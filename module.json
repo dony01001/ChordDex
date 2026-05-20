@@ -2,7 +2,7 @@
     "id": "chorddex",
     "name": "ChordDex",
     "abbrev": "CDX",
-    "version": "1.4.1",
+    "version": "1.4.2",
     "description": "Chord & note recognizer for Ableton Move. Catch 'em all.",
     "author": "dony01001",
     "license": "MIT",

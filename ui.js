@@ -36,48 +36,66 @@ var INTERVAL_NAMES = [
 var CHORD_PATTERNS = [
   // 6-note extensions
   { i: [0,2,4,5,7,11], n: 'maj11' },
+  { i: [0,2,4,5,11],   n: 'maj11' },  // no 5th
   // 5-note (9ths/11ths/13ths)
   { i: [0,2,4,7,10], n: '9'     },
+  { i: [0,2,4,10],   n: '9'     },  // no 5th
   { i: [0,2,4,7,11], n: 'maj9'  },
+  { i: [0,2,4,11],   n: 'maj9'  },  // no 5th
   { i: [0,2,3,7,10], n: 'm9'    },
+  { i: [0,2,3,10],   n: 'm9'    },  // no 5th
   { i: [0,1,4,7,10], n: '7b9'   },
+  { i: [0,1,4,10],   n: '7b9'   },  // no 5th
   { i: [0,3,4,7,10], n: '7#9'   },
+  { i: [0,3,4,10],   n: '7#9'   },  // no 5th
   { i: [0,2,4,6,10], n: '9b5'   },
   { i: [0,2,4,8,10], n: '9#5'   },
   { i: [0,2,4,7,9],  n: '6/9'   },
+  { i: [0,2,4,9],    n: '6/9'   },  // no 5th
   { i: [0,2,5,7,10], n: '11'    },
+  { i: [0,2,5,10],   n: '11'    },  // no 5th
   { i: [0,3,5,7,10], n: 'm11'   },
-  { i: [0,4,7,9,10], n: '13'    },
-  { i: [0,3,7,9,10], n: 'm13'   },
-  { i: [0,4,7,9,11], n: 'maj13' },
+  { i: [0,2,3,5,10], n: 'm11'   },  // no 5th
+  { i: [0,4,7,9,10], n: '13'      },
+  { i: [0,4,9,10],   n: '13'      },  // no 5th
+  { i: [0,5,7,9,10], n: '13sus4'  },  // dominant 13 suspended
+  { i: [0,3,7,9,10], n: 'm13'     },
+  { i: [0,3,9,10],   n: 'm13'     },  // no 5th
+  { i: [0,4,7,9,11], n: 'maj13'   },
+  { i: [0,4,9,11],   n: 'maj13'   },  // no 5th
   // 4-note sixths and sevenths
-  { i: [0,4,7,11],   n: 'maj7' },
-  { i: [0,4,7,10],   n: '7'    },
-  { i: [0,3,7,10],   n: 'm7'   },
-  { i: [0,3,7,11],   n: 'mM7'  },
-  { i: [0,4,6,10],   n: '7b5'  },
-  { i: [0,3,6,10],   n: 'm7b5' },
-  { i: [0,3,6,9],    n: 'dim7' },
-  { i: [0,4,8,10],   n: '7#5'  },
-  { i: [0,5,7,10],   n: '7sus4'},
-  { i: [0,4,7,9],    n: '6'    },
-  { i: [0,3,7,9],    n: 'm6'   },
-  { i: [0,2,4,7],    n: 'add9' },
-  { i: [0,2,3,7],    n: 'madd9'},
+  { i: [0,4,7,11],   n: 'maj7'    },
+  { i: [0,4,6,7,11], n: 'maj7#11' },  // Lydian
+  { i: [0,4,6,11],   n: 'maj7#11' },  // Lydian no 5th
+  { i: [0,4,7,10],   n: '7'       },
+  { i: [0,2,7,10],   n: '7sus2'   },  // modern jazz dominant
+  { i: [0,3,7,10],   n: 'm7'      },
+  { i: [0,3,7,11],   n: 'mM7'     },
+  { i: [0,4,6,10],   n: '7b5'     },
+  { i: [0,3,6,10],   n: 'm7b5'    },
+  { i: [0,3,6,9],    n: 'dim7'    },
+  { i: [0,4,8,10],   n: '7#5'     },
+  { i: [0,5,7,10],   n: '7sus4'   },
+  { i: [0,4,7,9],    n: '6'       },
+  { i: [0,4,9],      n: '6'       },  // no 5th
+  { i: [0,3,7,9],    n: 'm6'      },
+  { i: [0,3,9],      n: 'm6'      },  // no 5th
+  { i: [0,2,4,7],    n: 'add9'    },
+  { i: [0,2,3,7],    n: 'madd9'   },
   // Triads
-  { i: [0,4,7],      n: ''     },
-  { i: [0,3,7],      n: 'm'    },
-  { i: [0,3,6],      n: 'dim'  },
-  { i: [0,4,8],      n: 'aug'  },
-  { i: [0,2,7],      n: 'sus2' },
-  { i: [0,5,7],      n: 'sus4' },
+  { i: [0,4,7],      n: ''        },
+  { i: [0,3,7],      n: 'm'       },
+  { i: [0,3,6],      n: 'dim'     },
+  { i: [0,4,8],      n: 'aug'     },
+  { i: [0,2,7],      n: 'sus2'    },
+  { i: [0,5,7],      n: 'sus4'    },
   // Shell voicings (no 5th) — jazz common, pianist left hand
-  { i: [0,4,11],     n: 'maj7' },
-  { i: [0,4,10],     n: '7'    },
-  { i: [0,3,10],     n: 'm7'   },
-  { i: [0,3,11],     n: 'mM7'  },
+  { i: [0,4,11],     n: 'maj7'    },
+  { i: [0,4,10],     n: '7'       },
+  { i: [0,3,10],     n: 'm7'      },
+  { i: [0,3,11],     n: 'mM7'     },
   // Dyads
-  { i: [0,7],        n: '5'    },
+  { i: [0,7],        n: '5'       },
 ];
 
 var activeNotes   = {};
@@ -99,7 +117,7 @@ var LED_ROOT    = 120; // White — C (root), like the Pokédex screen
 var LED_SCALE   = 1;   // BrightRed — in-scale notes, Pokédex body
 var LED_OUT     = 0;   // Black — out-of-scale, off
 var LED_PRESSED = 8;   // BrightYellow — pressed pad, Pokédex button
-var LED_GHOST   = 7;   // DimYellow — pads that were part of the last chord
+var LED_GHOST   = 7;   // DimYellow — ghost pads (dimmer than pressed)
 
 // Pokeball palette
 var LED_POKE_RED    = 127; // pure red — top half
@@ -591,26 +609,26 @@ function draw() {
   if (activeCount === 0) {
     buildingMaxCount = 0;
   } else if (activeCount >= buildingMaxCount) {
-    // Growing or at peak — normal update. Snapshot pads for ghost.
+    // Growing or at peak — normal update.
     var wasGrowing = activeCount > buildingMaxCount;
+    var wasFromSilence = buildingMaxCount === 0;
     buildingMaxCount = activeCount;
     if (chord) {
       chordPersist = { name: chord.name, notes: chord.notes };
-      var newPeak = {};
-      for (var apk in activeNotes) newPeak[apk] = 1;
-      peakPads = newPeak;
-      // Old ghosts need clearing when a new chord starts being built.
+      if (wasGrowing && wasFromSilence) {
+        // Brand new chord after silence — clear old ghosts, fresh peakPads.
+        peakPads = {};
+        for (var apk in activeNotes) peakPads[apk] = 1;
+      }
+      // peakPads accumulates via onMidiMessageInternal note-on, no rebuild needed.
       if (wasGrowing) schedulePaintBase();
     }
   } else if (now - releaseDebounceAt >= RELEASE_DEBOUNCE_MS) {
     // Stable lower count for a while — staggered release. Accept new voicing.
+    // Update chord name but keep peakPads from the peak so ghost LEDs persist.
     buildingMaxCount = activeCount;
     if (chord) {
       chordPersist = { name: chord.name, notes: chord.notes };
-      var nowPeak = {};
-      for (var apk2 in activeNotes) nowPeak[apk2] = 1;
-      peakPads = nowPeak;
-      schedulePaintBase();
     }
   }
 
@@ -691,6 +709,15 @@ globalThis.tick = function() {
     dirty = true;
   }
   paintTick();
+  // Re-assert pressed color every tick so dropped LED commands self-correct.
+  for (var _ak in activeNotes) {
+    var _an = +_ak;
+    padLed(_an, LED_PRESSED);
+    var _as = absSemi(_an);
+    for (var _tw = 68; _tw <= 99; _tw++) {
+      if (_tw !== _an && absSemi(_tw) === _as) padLed(_tw, LED_PRESSED);
+    }
+  }
   // Force redraw once the release-debounce window expires so a staggered
   // release transitions without needing another MIDI event.
   if (lastActiveCount > 0 && lastActiveCount < buildingMaxCount &&
@@ -724,18 +751,19 @@ globalThis.onMidiMessageInternal = function(msg) {
   if (st === 0x90 && vel > 0) {
     if (isPad) {
       activeNotes[note] = vel;
+      peakPads[note] = 1;       // immediate ghost tracking (don't wait for draw)
       lastVelocity = vel;
       lastRawNote  = note;
-      paintTwins(note, true);
-      sendPitchOn(note, vel);
+      sendPitchOn(note, vel);   // MIDI first — LED call below queues after
+      paintTwins(note, true);   // wins any auto-light the Move applies on MIDI in
       dirty = true;
     }
 
   } else if (st === 0x80 || (st === 0x90 && vel === 0)) {
     if (isPad) {
       delete activeNotes[note];
-      paintTwins(note, false);
-      sendPitchOff(note);
+      sendPitchOff(note);       // MIDI first
+      paintTwins(note, false);  // then re-assert correct LED color
       dirty = true;
     }
 
