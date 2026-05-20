@@ -26,4 +26,4 @@ ssh "${MOVE_USER}@${MOVE_HOST}" "rm -f ${REMOTE_DIR}/dsp.so"
 
 ssh "${MOVE_USER}@${MOVE_HOST}" "chown -R ableton:users ${REMOTE_DIR}"
 
-echo "Done. Restart the Move to load the module."
+echo "Done. Open from the Tools menu (rescan via schwung-manager if needed)."

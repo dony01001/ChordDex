@@ -4,7 +4,7 @@
     "abbrev": "CDX",
     "version": "1.4.0",
     "description": "Chord & note recognizer for Ableton Move. Catch 'em all.",
-    "author": "custom",
+    "author": "dony01001",
     "license": "MIT",
     "ui": "ui.js",
     "api_version": 2,

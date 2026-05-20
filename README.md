@@ -48,7 +48,7 @@ Environment (Option B):
 - `MOVE_HOST` — hostname of the Move (default `move.local`)
 - `MOVE_USER` — SSH user (default `root`)
 
-Restart the Move to load the module. Then open it from the Tools menu.
+Open it from the Tools menu. If it doesn't appear, trigger a module rescan from schwung-manager.
 
 ## Files
 
