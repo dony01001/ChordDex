@@ -9,6 +9,7 @@ Tool module for the [Schwung](https://github.com/charlesvestal/schwung) platform
 ## Features
 
 - **MIDI out**: pads play through a Move track instrument. Load any instrument on a track, set its MIDI input to ch 1, and ChordDex sends note on/off as you play (USB cable 2, same path as Schwung's `seq-test`)
+- **MIDI in (EXT mode)**: send MIDI into the Move's USB-A port (e.g. from Scaler 3 on your PC) and ChordDex names the incoming chord on screen in real time. No pads needed. Header shows **EXT** while active
 - Detects chords played on the Move pads and displays the name on the 128×64 screen
 - Supports triads, 6ths, 7ths, 9ths, 11ths, 13ths, sus, add, power, slash chords, and shell voicings (e.g. `C-E-B` = `Cmaj7`)
 - Uses the bass note as a tiebreaker for ambiguous voicings (e.g. `C6` vs `Am7`)
@@ -58,7 +59,6 @@ Open it from the Tools menu. If it doesn't appear, trigger a module rescan from 
 
 ## Planned
 
-- **Octave shift**: knob or button to shift `MIDI_BASE_NOTE` up/down by 12 semitones. Some instruments sound too low with the default octave (C2). Target: v1.5.0.
 - **Key/scale selection**: change from hardcoded C major to any key and scale. Affects pad coloring and chord root tiebreaking.
 
 ## Notes
@@ -68,6 +68,10 @@ Open it from the Tools menu. If it doesn't appear, trigger a module rescan from 
   MIDI input to channel 1 to hear it.
 - Scale is currently hardcoded to C major. Configurable key/scale is a planned
   addition.
+- EXT mode: connect your PC via USB-A cable to the Move, set Scaler 3 (or any
+  DAW/plugin) to output MIDI to the Move. ChordDex detects and names each chord
+  as it arrives. No pad presses needed; pads resume normal behavior when you
+  press them.
 - The Move's isomorphic pad layout is: MIDI = `68 + row*8 + col`, pitch class
   `= (9 + row*5 + col) mod 12` (bottom-left = A).
 

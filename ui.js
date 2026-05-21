@@ -99,6 +99,8 @@ var CHORD_PATTERNS = [
 ];
 
 var activeNotes   = {};
+var externalNotes = {};   // { midiNote: vel } — notes arriving via USB-A MIDI in
+var extChordPersist = null; // last chord detected from external MIDI (ghost when silent)
 var lastVelocity  = 0;
 var lastRawNote   = -1;
 var dirty         = true;
@@ -454,6 +456,95 @@ function getChord() {
   return { name: '?', notes: noteNames };
 }
 
+// Chord detection from raw MIDI note numbers (0-127) — used for USB-A external input.
+// Mirrors getChord() but uses standard MIDI pitch: pc = note%12, bass = lowest note.
+function getChordFromMidi(notesMap) {
+  var nums = [];
+  for (var k in notesMap) nums.push(+k);
+  if (nums.length === 0) return null;
+  nums.sort(function(a, b) { return a - b; });
+
+  var pcSet = {};
+  for (var i = 0; i < nums.length; i++) pcSet[nums[i] % 12] = 1;
+  var pcs = [];
+  for (var p in pcSet) pcs.push(+p);
+  pcs.sort(function(a, b) { return a - b; });
+
+  var seenPc = {};
+  var noteNames = [];
+  for (var nn = 0; nn < nums.length; nn++) {
+    var pcv = nums[nn] % 12;
+    if (!seenPc[pcv]) {
+      seenPc[pcv] = 1;
+      noteNames.push(NOTE_NAMES[pcv]);
+    }
+  }
+  var bassPc = nums[0] % 12;
+
+  if (pcs.length === 1) {
+    var nm = NOTE_NAMES[pcs[0]];
+    var distinct = {};
+    for (var si = 0; si < nums.length; si++) distinct[nums[si]] = 1;
+    var cnt = 0; for (var ss in distinct) cnt++;
+    return { name: nm + (cnt > 1 ? ' Octave' : ''), notes: [nm] };
+  }
+
+  if (pcs.length === 2) {
+    var span = nums[nums.length - 1] - nums[0];
+    var iName = span < INTERVAL_NAMES.length ? INTERVAL_NAMES[span] : ('+' + span);
+    return { name: iName, notes: noteNames };
+  }
+
+  var best = null;
+  for (var ri = 0; ri < pcs.length; ri++) {
+    var root = pcs[ri];
+    var ivs = pcs.map(function(x) { return (x - root + 12) % 12; });
+    ivs.sort(function(a, b) { return a - b; });
+    for (var pi = 0; pi < CHORD_PATTERNS.length; pi++) {
+      var pat = CHORD_PATTERNS[pi].i;
+      if (!setsEqual(pat, ivs)) continue;
+      var priority = (root === bassPc ? 2 : 1);
+      if (!best || priority > best.priority ||
+          (priority === best.priority && pat.length > best.pat.length)) {
+        best = { root: root, pat: pat, name: CHORD_PATTERNS[pi].n, priority: priority };
+      }
+    }
+  }
+  if (best) {
+    var label = NOTE_NAMES[best.root] + best.name;
+    if (best.root !== bassPc) label += '/' + NOTE_NAMES[bassPc];
+    return { name: label, notes: noteNames };
+  }
+
+  var fit = null;
+  for (var ri2 = 0; ri2 < pcs.length; ri2++) {
+    var root2 = pcs[ri2];
+    var ivs2 = pcs.map(function(x) { return (x - root2 + 12) % 12; });
+    for (var pi2 = 0; pi2 < CHORD_PATTERNS.length; pi2++) {
+      var pat2 = CHORD_PATTERNS[pi2].i;
+      if (pat2.length > ivs2.length) continue;
+      var ok = true;
+      for (var xi = 0; xi < pat2.length; xi++) {
+        if (ivs2.indexOf(pat2[xi]) === -1) { ok = false; break; }
+      }
+      if (!ok) continue;
+      var extras = ivs2.length - pat2.length;
+      var bassBonus = (root2 === bassPc ? 1 : 0);
+      var score = pat2.length * 100 - extras * 10 + bassBonus;
+      if (!fit || score > fit.score) {
+        fit = { root: root2, name: CHORD_PATTERNS[pi2].n, score: score };
+      }
+    }
+  }
+  if (fit) {
+    var lbl = NOTE_NAMES[fit.root] + fit.name + '?';
+    if (fit.root !== bassPc) lbl += '/' + NOTE_NAMES[bassPc];
+    return { name: lbl, notes: noteNames };
+  }
+
+  return { name: '?', notes: noteNames };
+}
+
 // 5x7 bitmap font for scaled rendering. Each glyph is 7 rows, top to
 // bottom; each row's low 5 bits are the pixels, MSB = leftmost pixel.
 var FONT_5x7 = {
@@ -601,12 +692,28 @@ function draw() {
   print(2, 1, 'CHORDDEX', 0);
   var octShift = Math.round((MIDI_BASE_NOTE - MIDI_BASE_DEFAULT) / 12);
   var octLabel = octShift === 0 ? '' : (octShift > 0 ? '+' + octShift : '' + octShift);
-  if (octLabel) print(128 - octLabel.length * 6 - 2, 1, octLabel, 0);
 
-  var chord = getChord();
+  // External MIDI state
+  var extCount = 0;
+  for (var _ek in externalNotes) extCount++;
+  var extActive = extCount > 0;
+
   var activeCount = 0;
   for (var _k in activeNotes) activeCount++;
   var now = Date.now();
+
+  // useExt: show ext chord when USB-A notes are playing, or as ghost when no pads held
+  var useExt = extActive || (extChordPersist !== null && activeCount === 0);
+
+  // Header right label: EXT badge (ext mode) or octave-shift indicator (pad mode)
+  if (useExt) {
+    print(128 - 3 * 6 - 2, 1, 'EXT', 0);
+  } else if (octLabel) {
+    print(128 - octLabel.length * 6 - 2, 1, octLabel, 0);
+  }
+
+  // Pad chord state machine (runs unconditionally to keep pad state consistent)
+  var chord = getChord();
 
   // Track drops to gate "staggered-release" acceptance by a debounce window.
   if (activeCount < lastActiveCount) releaseDebounceAt = now;
@@ -631,7 +738,6 @@ function draw() {
     }
   } else if (now - releaseDebounceAt >= RELEASE_DEBOUNCE_MS) {
     // Stable lower count for a while — staggered release. Accept new voicing.
-    // Update chord name but keep peakPads from the peak so ghost LEDs persist.
     buildingMaxCount = activeCount;
     if (chord) {
       chordPersist = { name: chord.name, notes: chord.notes };
@@ -639,8 +745,33 @@ function draw() {
   }
 
   var atPeak = activeCount > 0 && activeCount >= buildingMaxCount;
-  var show = atPeak ? chord : (chordPersist || chord);
-  var dither = (activeCount === 0) && !!chordPersist;
+  var show, dither;
+  var activePcs = {};
+  var persistPcs = null;
+
+  if (useExt) {
+    // External MIDI mode: display chord from USB-A notes, ignore pad chord
+    if (extActive) {
+      var extChord = getChordFromMidi(externalNotes);
+      if (extChord) extChordPersist = extChord;
+      show = extChord;
+      dither = false;
+      for (var _en in externalNotes) activePcs[(+_en) % 12] = 1;
+    } else {
+      // Ext ghost: all ext notes released, show last ext chord dithered
+      show = extChordPersist;
+      dither = true;
+    }
+  } else {
+    // Pad mode
+    show = atPeak ? chord : (chordPersist || chord);
+    dither = (activeCount === 0) && !!chordPersist;
+    for (var _kn in activeNotes) activePcs[pc(+_kn)] = 1;
+    if (!atPeak && chordPersist) {
+      persistPcs = {};
+      for (var _pk in peakPads) persistPcs[pc(+_pk)] = 1;
+    }
+  }
 
   if (!show) {
     bigPrintCentered(12, '---', 1, 2);
@@ -661,19 +792,10 @@ function draw() {
   }
 
   // Chromatic keyboard at bottom.
-  var activePcs = {};
-  for (var _kn in activeNotes) activePcs[pc(+_kn)] = 1;
-  var persistPcs = null;
-  if (!atPeak && chordPersist) {
-    persistPcs = {};
-    for (var _pk in peakPads) persistPcs[pc(+_pk)] = 1;
-  }
   drawKeyboard(activePcs, persistPcs);
 
-
-  // Screen reader: announce only at peak (growing/stable), never during release.
-  // Intervals get note names prepended so major/minor is unambiguous by ear.
-  if (atPeak && chord) {
+  // Screen reader: announce chord changes in both pad and ext mode.
+  if (!useExt && atPeak && chord) {
     var label = chord.name;
     if (label !== lastAnnouncedLabel) {
       lastAnnouncedLabel = label;
@@ -682,7 +804,12 @@ function draw() {
         : speakLabel(label);
       announce(spoken);
     }
-  } else if (activeCount === 0) {
+  } else if (useExt && extActive && show) {
+    if (show.name !== lastAnnouncedLabel) {
+      lastAnnouncedLabel = show.name;
+      announce(speakLabel(show.name));
+    }
+  } else if (!useExt && activeCount === 0) {
     lastAnnouncedLabel = '';
   }
 
@@ -694,6 +821,8 @@ globalThis.init = function() {
   // aren't dropped before the host has shown the tool UI.
   _needsInitPaint  = true;
   activeNotes      = {};
+  externalNotes    = {};
+  extChordPersist  = null;
   lastVelocity     = 0;
   lastRawNote      = -1;
   lastAnnouncedLabel = '';
@@ -787,6 +916,29 @@ globalThis.onMidiMessageInternal = function(msg) {
     activeNotes = {};
     flushAllPitches();
     schedulePaintBase();
+    dirty = true;
+  }
+};
+
+// USB-A MIDI input — receives chords from external devices (e.g. Scaler 3 on PC).
+// msg = [status, d1, d2] (raw 3-byte MIDI, no USB packet wrapper).
+// No MIDI output or LED changes from external notes (avoid feedback loops).
+globalThis.onMidiMessageExternal = function(msg) {
+  if (!msg || msg.length < 2) return;
+
+  var st   = msg[0] & 0xF0;
+  var note = msg[1];
+  var vel  = msg.length > 2 ? msg[2] : 0;
+
+  if (st === 0x90 && vel > 0) {
+    externalNotes[note] = vel;
+    dirty = true;
+  } else if (st === 0x80 || (st === 0x90 && vel === 0)) {
+    delete externalNotes[note];
+    dirty = true;
+  } else if (st === 0xB0 && note === 123) {
+    // All notes off
+    externalNotes = {};
     dirty = true;
   }
 };
