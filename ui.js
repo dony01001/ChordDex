@@ -258,8 +258,11 @@ function padsAllOff() {
 // use. 4-byte USB-MIDI packet: [cin, status, d1, d2] where cin = high nibble
 // of status (0x09 note on, 0x08 note off). Configure a Move track with the
 // matching MIDI in channel and an instrument to hear sound.
-var MIDI_BASE_NOTE = 36;  // bottom-left pad (absSemi 9) → MIDI 45 (A2)
-var MIDI_CHANNEL   = 0;   // 0-15. User-facing ch = MIDI_CHANNEL + 1 (= 1).
+var MIDI_BASE_NOTE     = 36;  // bottom-left pad (absSemi 9) → MIDI 45 (A2)
+var MIDI_BASE_DEFAULT  = 36;  // reset target
+var MIDI_BASE_MIN      = 0;   // floor: keeps all pads ≥ 0
+var MIDI_BASE_MAX      = 72;  // ceiling: top pad stays ≤ 127
+var MIDI_CHANNEL       = 0;   // 0-15. User-facing ch = MIDI_CHANNEL + 1 (= 1).
 var pitchRefcount  = {};
 
 function padPitch(note) {
@@ -596,6 +599,9 @@ function draw() {
   // Slim header
   fill_rect(0, 0, 128, 9, 1);
   print(2, 1, 'CHORDDEX', 0);
+  var octShift = Math.round((MIDI_BASE_NOTE - MIDI_BASE_DEFAULT) / 12);
+  var octLabel = octShift === 0 ? '' : (octShift > 0 ? '+' + octShift : '' + octShift);
+  if (octLabel) print(128 - octLabel.length * 6 - 2, 1, octLabel, 0);
 
   var chord = getChord();
   var activeCount = 0;
@@ -739,6 +745,15 @@ globalThis.onMidiMessageInternal = function(msg) {
     flushAllPitches();
     if (typeof host_return_to_menu === 'function') host_return_to_menu();
     else if (typeof host_exit_module === 'function') host_exit_module();
+    return;
+  }
+
+  // Octave +/- keys (CC 55 = up, CC 54 = down) — shift MIDI_BASE_NOTE by 12.
+  if (st === 0xB0 && (note === 55 || note === 54) && vel > 0) {
+    flushAllPitches();
+    var delta = (note === 55) ? 12 : -12;
+    MIDI_BASE_NOTE = Math.max(MIDI_BASE_MIN, Math.min(MIDI_BASE_MAX, MIDI_BASE_NOTE + delta));
+    dirty = true;
     return;
   }
 

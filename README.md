@@ -56,6 +56,11 @@ Open it from the Tools menu. If it doesn't appear, trigger a module rescan from 
 - `ui.js` — tool UI: chord detection, LED painting, screen rendering
 - `install.sh` — deploys `module.json` + `ui.js` to the Move via SSH
 
+## Planned
+
+- **Octave shift**: knob or button to shift `MIDI_BASE_NOTE` up/down by 12 semitones. Some instruments sound too low with the default octave (C2). Target: v1.5.0.
+- **Key/scale selection**: change from hardcoded C major to any key and scale. Affects pad coloring and chord root tiebreaking.
+
 ## Notes
 
 - Audio: pads send MIDI to Move tracks via `move_midi_inject_to_move` on USB
