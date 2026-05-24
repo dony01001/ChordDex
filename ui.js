@@ -272,6 +272,7 @@ function saveSettings() {
   host_write_file(SETTINGS_PATH, JSON.stringify({
     midiCh:    MIDI_CHANNEL,
     jogMode:   jogPressMode,
+    jogDepth:  jogDepth,
     bassRow:   bassRowMode,
     transpose: transposeOffset
   }));
@@ -285,6 +286,7 @@ function loadSettings() {
     var obj = JSON.parse(raw);
     if (typeof obj.midiCh    === 'number')  MIDI_CHANNEL    = Math.max(0, Math.min(15, obj.midiCh));
     if (typeof obj.jogMode   === 'number')  jogPressMode    = (obj.jogMode === 1) ? JOG_JUMP : JOG_BEND;
+    if (typeof obj.jogDepth  === 'number')  jogDepth        = obj.jogDepth < 0 ? -1 : obj.jogDepth > 0 ? 1 : 0;
     if (typeof obj.bassRow   === 'boolean') bassRowMode     = obj.bassRow;
     if (typeof obj.transpose === 'number')  transposeOffset = Math.max(TRANSPOSE_MIN, Math.min(TRANSPOSE_MAX, obj.transpose));
   } catch (e) {}
@@ -300,7 +302,9 @@ var settingsEditing = false;  // true while editing a setting's value
 
 // Jog-press modes
 var JOG_BEND = 0, JOG_JUMP = 1;
-var jogPressMode = JOG_BEND;  // 0=pitch-wheel -12, 1=note retrigger -12
+var jogPressMode = JOG_BEND;  // 0=pitch-wheel, 1=note retrigger
+var jogDepth = -1;            // bend/jump direction: -1=down, 0=off, +1=up
+var JOG_DEPTH_MIN = -1, JOG_DEPTH_MAX = 1;
 
 // Bass row
 var bassRowMode = false;        // bottom row sounds -12 semitones
@@ -383,7 +387,7 @@ function decodePitchKey(key) { return { ch: MIDI_CHANNEL, p: key }; }
 
 function sendPitchOn(note, vel) {
   var p = padPitch(note);
-  if (jogJumpActive) p -= 12;
+  if (jogJumpActive) p += jogDepth;
   if (p < 0 || p > 127) return;
   var ch = rowChannel(note);
   var key = getPitchKey(ch, p);
@@ -394,7 +398,7 @@ function sendPitchOn(note, vel) {
 
 function sendPitchOff(note) {
   var p = padPitch(note);
-  if (jogJumpActive) p -= 12;
+  if (jogJumpActive) p += jogDepth;
   if (p < 0 || p > 127) return;
   var ch = rowChannel(note);
   var key = getPitchKey(ch, p);
@@ -819,7 +823,7 @@ function speakInterval(name, noteNames) {
 function drawOctaveIndicator() {
   // While jog bend is active, show marker 12 semitones lower so the display
   // tracks the sounding pitch rather than the notional transpose position.
-  var bendOff = jogBendActive ? -12 : 0;
+  var bendOff = jogBendActive ? jogDepth : 0;
   var loMidi = 9  + transposeOffset + bendOff + MIDI_BASE_NOTE;
   var hiMidi = 31 + transposeOffset + bendOff + MIDI_BASE_NOTE;
   // Map MIDI 21-108 → x 0-127
@@ -855,14 +859,15 @@ function drawSettings() {
   print(2, 2, 'SETTINGS', 1);
   fill_rect(0, 12, 128, 1, 1);
 
-  var labels = ['MIDI Ch', 'Jog press', 'Bass row'];
+  var labels = ['MIDI Ch', 'Jog press', 'Jog depth', 'Bass row'];
   var values = [
     String(MIDI_CHANNEL + 1),
     jogPressMode === JOG_BEND ? 'Bend' : 'Jump',
-    bassRowMode               ? '-12'  : 'Off'
+    jogDepth < 0 ? 'Down' : jogDepth > 0 ? 'Up' : 'Off',
+    bassRowMode ? '-12' : 'Off'
   ];
 
-  for (var i = 0; i < 3; i++) {
+  for (var i = 0; i < 4; i++) {
     var y = 14 + i * 9;
     var sel = (i === settingsCursor);
     if (sel) fill_rect(0, y - 1, 128, 9, 1);
@@ -1124,6 +1129,9 @@ globalThis.onMidiMessageInternal = function(msg) {
             // Jog press: cycle Bend/Jump
             jogPressMode = (jogPressMode === JOG_BEND) ? JOG_JUMP : JOG_BEND;
           } else if (settingsCursor === 2) {
+            // Jog depth: -24 to +24 semitones
+            jogDepth = Math.max(JOG_DEPTH_MIN, Math.min(JOG_DEPTH_MAX, jogDepth + sd));
+          } else if (settingsCursor === 3) {
             // Bass row: toggle Off/-12
             bassRowMode = !bassRowMode;
             var anyHeld = false;
@@ -1133,7 +1141,7 @@ globalThis.onMidiMessageInternal = function(msg) {
           }
         } else {
           // Browse mode: scroll the cursor
-          settingsCursor = (settingsCursor + (sd > 0 ? 1 : -1) + 3) % 3;
+          settingsCursor = (settingsCursor + (sd > 0 ? 1 : -1) + 4) % 4;
         }
         dirty = true;
       }
@@ -1205,20 +1213,18 @@ globalThis.onMidiMessageInternal = function(msg) {
         dirty = true;
       }
     } else {
-      // Bend mode: pitch-wheel -12 on MIDI_CHANNEL.
-      if (vel > 0 && !jogBendActive) {
+      // Bend mode: full pitch-wheel in jogDepth direction (synth controls range).
+      if (vel > 0 && !jogBendActive && jogDepth !== 0) {
         jogBendActive = true;
-        midiOut([0xB0 | MIDI_CHANNEL, 101, 0]);    // RPN MSB
-        midiOut([0xB0 | MIDI_CHANNEL, 100, 0]);    // RPN LSB
-        midiOut([0xB0 | MIDI_CHANNEL,   6, 12]);   // bend range 12 semitones
-        midiOut([0xB0 | MIDI_CHANNEL,  38, 0]);
-        midiOut([0xB0 | MIDI_CHANNEL, 101, 127]);  // null RPN
-        midiOut([0xB0 | MIDI_CHANNEL, 100, 127]);
-        midiOut([0xE0 | MIDI_CHANNEL, 0, 0]);      // full bend down
+        if (jogDepth < 0) {
+          midiOut([0xE0 | MIDI_CHANNEL, 0, 0]);         // full bend down
+        } else {
+          midiOut([0xE0 | MIDI_CHANNEL, 0x7F, 0x7F]);  // full bend up
+        }
         dirty = true;
       } else if (vel === 0 && jogBendActive) {
         jogBendActive = false;
-        midiOut([0xE0 | MIDI_CHANNEL, 0, 64]);     // centre
+        midiOut([0xE0 | MIDI_CHANNEL, 0, 64]);          // centre
         dirty = true;
       }
     }
