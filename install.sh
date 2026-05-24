@@ -4,7 +4,7 @@ set -euo pipefail
 MODULE_ID="chorddex"
 OLD_MODULE_ID="midi-chord-detector"
 MOVE_HOST="${MOVE_HOST:-move.local}"
-MOVE_USER="${MOVE_USER:-root}"
+MOVE_USER="${MOVE_USER:-ableton}"
 REMOTE_DIR="/data/UserData/schwung/modules/tools/${MODULE_ID}"
 
 echo "Installing ${MODULE_ID} to ${MOVE_USER}@${MOVE_HOST}:${REMOTE_DIR}"
