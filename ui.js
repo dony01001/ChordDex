@@ -1174,31 +1174,12 @@ globalThis.tick = function() {
     dirty = true;
   }
   paintTick();
-  // Re-assert pressed color every tick so dropped LED commands self-correct.
-  for (var _ak in activeNotes) {
-    var _an = +_ak;
-    padLed(_an, LED_PRESSED);
-    var _as = soundingSemi(_an);
-    for (var _tw = 68; _tw <= 99; _tw++) {
-      if (_tw !== _an && soundingSemi(_tw) === _as) padLed(_tw, LED_PRESSED);
-    }
-  }
-  // Reinforce ghosts + their twins after release. Firmware auto-light (green)
-  // fires late on note-off and would otherwise win the race, especially on
-  // out-of-scale pads whose baseColor is OFF. Cover the snap pad AND every
-  // pad sharing its sounding pitch.
-  if (chordPersist) {
-    for (var _pk in peakPads) {
-      var _pn = +_pk;
-      if (activeNotes[_pn]) continue;
-      var _ps = soundingSemi(_pn);
-      for (var _tt = 68; _tt <= 99; _tt++) {
-        if (_tt === _pn || soundingSemi(_tt) === _ps) {
-          if (!activeNotes[_tt]) padLed(_tt, baseColor(_tt));
-        }
-      }
-    }
-  }
+  // Reinforce all pad LEDs every tick — beats firmware auto-light (green)
+  // which fires asynchronously after note events and overwrites our colors.
+  // paintAllNow covers active notes, their twins, ghost pads, and base scale.
+  // This replaces the old separate active-note + ghost-pad loops; those were
+  // incomplete when peakPads was rebuilt and dropped stale pads mid-session.
+  paintAllNow();
   // Force redraw once the release-debounce window expires so a staggered
   // release transitions without needing another MIDI event.
   if (lastActiveCount > 0 && lastActiveCount < buildingMaxCount &&
