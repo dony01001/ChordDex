@@ -102,6 +102,7 @@ var activeNotes   = {};
 var externalNotes = {};   // { midiNote: vel } — notes arriving via USB-A MIDI in
 var externalPadLeds = {}; // { extMidiNote: [padNum,...] } — pads currently lit by ext note
 var extChordPersist = null; // last chord detected from external MIDI (ghost when silent)
+var extBuildingMax  = 0;   // peak ext note count in current burst (mirrors buildingMaxCount)
 var lastVelocity  = 0;
 var lastRawNote   = -1;
 var dirty         = true;
@@ -1049,9 +1050,17 @@ function draw() {
   if (useExt) {
     // External MIDI mode: display chord from USB-A notes, ignore pad chord
     if (extActive) {
-      var extChord = getChordFromMidi(externalNotes);
-      if (extChord) extChordPersist = extChord;
-      show = extChord;
+      // Only update extChordPersist while note count is at peak or growing —
+      // same logic as buildingMaxCount for pads. Prevents staggered-release
+      // from overwriting the peak chord with a partial (e.g. last note alone).
+      if (extCount >= extBuildingMax) {
+        extBuildingMax = extCount;
+        var extChord = getChordFromMidi(externalNotes);
+        if (extChord) extChordPersist = extChord;
+        show = extChord || extChordPersist;
+      } else {
+        show = extChordPersist;
+      }
       dither = false;
       for (var _en in externalNotes) activePcs[(+_en) % 12] = 1;
     } else {
@@ -1130,6 +1139,7 @@ globalThis.init = function() {
   activeNotes      = {};
   externalNotes    = {};
   extChordPersist  = null;
+  extBuildingMax   = 0;
   externalPadLeds  = {};
   lastVelocity     = 0;
   lastRawNote      = -1;
@@ -1395,6 +1405,7 @@ globalThis.onMidiMessageExternal = function(msg) {
     for (var _en0 in externalNotes) { wasExtSilent = false; break; }
     if (wasExtSilent) {
       // New ext burst: clear physical chord state so ext takes over the grid.
+      extBuildingMax = 0;
       flushAllPitches();
       activeNotes = {};
       chordSnapshot = {};
