@@ -100,6 +100,7 @@ var CHORD_PATTERNS = [
 
 var activeNotes   = {};
 var externalNotes = {};   // { midiNote: vel } — notes arriving via USB-A MIDI in
+var externalPadLeds = {}; // { extMidiNote: [padNum,...] } — pads currently lit by ext note
 var extChordPersist = null; // last chord detected from external MIDI (ghost when silent)
 var lastVelocity  = 0;
 var lastRawNote   = -1;
@@ -138,9 +139,100 @@ function padLed(note, vel) {
   move_midi_internal_send([0x09, 0x90, note, vel]);
 }
 
+// Linear semitone shift: find pad whose absSemi == absSemi(origPad) - shiftDelta.
+// No pc wrap — if target absSemi falls outside grid range (9..31), return -1
+// so the ghost slides off-edge like a shift register. Same-row first, then
+// nearest rows, to keep the ghost visually close to the original press.
+function findShiftedPad(origPad, shiftDelta) {
+  var origRow = Math.floor((origPad - 68) / 8);
+  var targetAbs = absSemi(origPad) - shiftDelta;
+  if (targetAbs < 9 || targetAbs > 31) return -1;
+  for (var c = 0; c < 8; c++) {
+    var n = 68 + origRow * 8 + c;
+    if (absSemi(n) === targetAbs) return n;
+  }
+  for (var dr = 1; dr <= 3; dr++) {
+    for (var sgn = 1; sgn >= -1; sgn -= 2) {
+      var r = origRow + sgn * dr;
+      if (r < 0 || r > 3) continue;
+      for (var c2 = 0; c2 < 8; c2++) {
+        var n2 = 68 + r * 8 + c2;
+        if (absSemi(n2) === targetAbs) return n2;
+      }
+    }
+  }
+  return -1;
+}
+
+// All grid pads sharing the given physical absSemi (twins included).
+function findPadsByAbsSemi(target) {
+  var out = [];
+  if (target < 9 || target > 31) return out;
+  for (var n = 68; n <= 99; n++) {
+    if (absSemi(n) === target) out.push(n);
+  }
+  return out;
+}
+
+// Map an external MIDI note to one or more pads (the inverse of padPitch).
+// padPitch = absSemi + transposeOffset + MIDI_BASE_NOTE, so the matching
+// pads have absSemi == extNote - MIDI_BASE_NOTE - transposeOffset.
+function lightExternalPad(extNote, vel) {
+  var pads = findPadsByAbsSemi(extNote - MIDI_BASE_NOTE - transposeOffset);
+  externalPadLeds[extNote] = pads;
+  for (var i = 0; i < pads.length; i++) {
+    var p = pads[i];
+    activeNotes[p] = vel || 100;
+    chordSnapshot[p] = transposeOffset;
+    peakPads[p] = 1;
+    paintTwins(p, true);
+    padLed(p, LED_PRESSED);
+  }
+}
+
+function clearExternalPad(extNote) {
+  var pads = externalPadLeds[extNote] || [];
+  delete externalPadLeds[extNote];
+  for (var i = 0; i < pads.length; i++) {
+    var p = pads[i];
+    delete activeNotes[p];
+    paintTwins(p, false);
+    if (semiHasActive(soundingSemi(p))) padLed(p, LED_PRESSED);
+    else padLed(p, baseColor(p));
+  }
+}
+
+// Re-resolve all ext-note→pad mappings (needed after transposeOffset changes).
+function refreshExternalPads() {
+  for (var en in externalPadLeds) {
+    var oldPads = externalPadLeds[en];
+    for (var i = 0; i < oldPads.length; i++) {
+      var p = oldPads[i];
+      delete activeNotes[p];
+      if (!activeNotes[p]) padLed(p, baseColor(p));
+    }
+  }
+  externalPadLeds = {};
+  for (var en2 in externalNotes) lightExternalPad(+en2, externalNotes[en2]);
+}
+
 function baseColor(note) {
-  // Ghost only on the physical pad the user pressed, not its twins.
-  if (chordPersist && peakPads[note] && !activeNotes[note]) return LED_GHOST;
+  // Multi-pad ghost: each peak pad tracked with its transposeOffset snapshot.
+  // After release + encoder rotate, ghost slides to the pad now holding the
+  // original sounding pitch. Twins (pads sharing absSemi) lit dim only while
+  // user is actively pressing pads, to avoid clutter after release.
+  if (!activeNotes[note] && chordPersist) {
+    var anyActive = false;
+    for (var ack in activeNotes) { anyActive = true; break; }
+    var nAbs = absSemi(note);
+    for (var snap in chordSnapshot) {
+      var delta = transposeOffset - chordSnapshot[snap];
+      var ghost = findShiftedPad(+snap, delta);
+      if (ghost < 0) continue;
+      if (ghost === note) return LED_GHOST;
+      if (anyActive && absSemi(ghost) === nAbs) return LED_GHOST;
+    }
+  }
   var p = pc(note);
   if (p === 0) return LED_ROOT;
   if (SCALE_MAJOR[p]) return LED_SCALE;
@@ -762,6 +854,7 @@ function bigPrintCentered(y, text, color, scale, dither) {
 // Chord persistence / fade after release.
 // Ghost stays in dither forever until a new chord replaces it.
 var chordPersist = null;         // { name, notes } | null
+var chordSnapshot = {};          // { padNote: transposeOffsetAtPress } — for ghost shift tracking
 var buildingMaxCount = 0;        // peak note count in current press session
 var peakPads = {};               // { midiNote: 1 } — pads lit at peak of current chord
 var lastActiveCount   = 0;
@@ -934,7 +1027,11 @@ function draw() {
       if (wasGrowing && wasFromSilence) {
         // Brand new chord after silence — clear old ghosts, fresh peakPads.
         peakPads = {};
-        for (var apk in activeNotes) peakPads[apk] = 1;
+        chordSnapshot = {};
+        for (var apk in activeNotes) {
+          peakPads[apk] = 1;
+          chordSnapshot[apk] = transposeOffset;
+        }
       }
       // peakPads accumulates via onMidiMessageInternal note-on, no rebuild needed.
       if (wasGrowing) schedulePaintBase();
@@ -1030,10 +1127,12 @@ globalThis.init = function() {
   activeNotes      = {};
   externalNotes    = {};
   extChordPersist  = null;
+  externalPadLeds  = {};
   lastVelocity     = 0;
   lastRawNote      = -1;
   lastAnnouncedLabel = '';
   chordPersist     = null;
+  chordSnapshot    = {};
   buildingMaxCount = 0;
   lastActiveCount  = 0;
   releaseDebounceAt = 0;
@@ -1164,9 +1263,10 @@ globalThis.onMidiMessageInternal = function(msg) {
     if (jdelta !== 0) {
       flushAllPitches();
       activeNotes = {};
-      peakPads = {};
       buildingMaxCount = 0;
+      // Keep peakPads / chordSnapshot / chordPersist so ghost slides with the transpose.
       transposeOffset = Math.max(TRANSPOSE_MIN, Math.min(TRANSPOSE_MAX, transposeOffset + jdelta));
+      refreshExternalPads();
       schedulePaintBase();
       dirty = true;
     }
@@ -1188,10 +1288,11 @@ globalThis.onMidiMessageInternal = function(msg) {
   if (st === 0xB0 && (note === 55 || note === 54) && vel > 0) {
     flushAllPitches();
     activeNotes = {};
-    peakPads = {};
     buildingMaxCount = 0;
+    // Keep ghost state so the last chord slides ±12 with the octave shift.
     var delta = (note === 55) ? 12 : -12;
     transposeOffset = Math.max(TRANSPOSE_MIN, Math.min(TRANSPOSE_MAX, transposeOffset + delta));
+    refreshExternalPads();
     schedulePaintBase();
     dirty = true;
     return;
@@ -1219,9 +1320,10 @@ globalThis.onMidiMessageInternal = function(msg) {
     if (vel > 0 && transposeOffset !== 0) {
       flushAllPitches();
       activeNotes = {};
-      peakPads = {};
       buildingMaxCount = 0;
+      // Keep ghost state so reset slides the last chord back to home position.
       transposeOffset = 0;
+      refreshExternalPads();
       schedulePaintBase();
       dirty = true;
     }
@@ -1236,9 +1338,22 @@ globalThis.onMidiMessageInternal = function(msg) {
 
   if (st === 0x90 && vel > 0) {
     if (isPad) {
+      var wasSilent = true;
+      for (var _ack in activeNotes) { wasSilent = false; break; }
+      if (wasSilent) {
+        // New physical chord — discard ext ghost so it doesn't take over after release.
+        extChordPersist = null;
+        externalNotes = {};
+        for (var _exn in externalPadLeds) {
+          var _exp = externalPadLeds[_exn];
+          for (var _ei = 0; _ei < _exp.length; _ei++) delete activeNotes[_exp[_ei]];
+        }
+        externalPadLeds = {};
+      }
       var tvel = applyVelocityCurve(vel);
       activeNotes[note] = tvel;
       peakPads[note] = 1;       // immediate ghost tracking (don't wait for draw)
+      chordSnapshot[note] = transposeOffset;  // snapshot for ghost-shift tracking
       lastVelocity = tvel;
       lastRawNote  = note;
       sendPitchOn(note, tvel);  // MIDI first — LED call below queues after
@@ -1274,14 +1389,30 @@ globalThis.onMidiMessageExternal = function(msg) {
   var vel  = msg.length > 2 ? msg[2] : 0;
 
   if (st === 0x90 && vel > 0) {
+    var wasExtSilent = true;
+    for (var _en0 in externalNotes) { wasExtSilent = false; break; }
+    if (wasExtSilent) {
+      // New ext burst: clear physical chord state so ext takes over the grid.
+      flushAllPitches();
+      activeNotes = {};
+      chordSnapshot = {};
+      peakPads = {};
+      chordPersist = null;
+      buildingMaxCount = 0;
+      schedulePaintBase();
+    }
     externalNotes[note] = vel;
+    lightExternalPad(note, vel);
     dirty = true;
   } else if (st === 0x80 || (st === 0x90 && vel === 0)) {
     delete externalNotes[note];
+    clearExternalPad(note);
+    schedulePaintBase();
     dirty = true;
   } else if (st === 0xB0 && note === 123) {
-    // All notes off
     externalNotes = {};
+    for (var en in externalPadLeds) clearExternalPad(+en);
+    externalPadLeds = {};
     dirty = true;
   }
 };
