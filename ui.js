@@ -124,6 +124,12 @@ var LED_OUT     = 0;   // Black — out-of-scale, off
 var LED_PRESSED = 8;   // BrightYellow — pressed pad, Pokédex button
 var LED_GHOST   = 7;   // DimYellow — ghost pads (dimmer than pressed)
 
+// Note-color mode: each unique sounding pitch in the chord gets a distinct color.
+// Colors assigned bass→treble. Twins (same sounding semi) share the same slot.
+var noteColorMode = false;
+var NOTE_COLORS = [120, 127, 126, 8, 36, 49, 79];
+//                 wht  red  grn  yel  cyn  org  pur  (approx Move LED palette)
+
 // Pokeball palette
 var LED_POKE_RED    = 127; // pure red — top half
 var LED_POKE_BLACK  = 0;   // center band
@@ -186,7 +192,7 @@ function lightExternalPad(extNote, vel) {
     chordSnapshot[p] = transposeOffset;
     peakPads[p] = 1;
     paintTwins(p, true);
-    padLed(p, LED_PRESSED);
+    padLed(p, noteColorFor(p));
   }
 }
 
@@ -241,6 +247,17 @@ function baseColor(note) {
 
 function paintBase() {
   for (var n = 68; n <= 99; n++) padLed(n, baseColor(n));
+}
+
+// Immediate full repaint respecting activeNotes — used to crush firmware
+// auto-light (green flashes) right after ext-MIDI bursts. Costlier than
+// the progressive paintTick, but deterministic.
+function paintAllNow() {
+  for (var n = 68; n <= 99; n++) {
+    if (activeNotes[n]) padLed(n, noteColorFor(n));
+    else if (semiHasActive(soundingSemi(n))) padLed(n, noteColorFor(n));
+    else padLed(n, baseColor(n));
+  }
 }
 
 // ── Mini chromatic keyboard ───────────────────────────────────────────────
@@ -338,8 +355,8 @@ function paintTick() {
   for (var i = paintIndex; i < end; i++) {
     var note = 68 + i;
     // Preserve held pads and their twin pads (same absolute pitch) with pressed color.
-    if (activeNotes[note]) padLed(note, LED_PRESSED);
-    else if (semiHasActive(soundingSemi(note))) padLed(note, LED_PRESSED);
+    if (activeNotes[note]) padLed(note, noteColorFor(note));
+    else if (semiHasActive(soundingSemi(note))) padLed(note, noteColorFor(note));
     else padLed(note, baseColor(note));
   }
   paintIndex = end;
@@ -363,11 +380,12 @@ var SETTINGS_PATH = '/data/UserData/schwung/modules/tools/chorddex/settings.json
 function saveSettings() {
   if (typeof host_write_file !== 'function') return;
   host_write_file(SETTINGS_PATH, JSON.stringify({
-    midiCh:    MIDI_CHANNEL,
-    jogMode:   jogPressMode,
-    jogDepth:  jogDepth,
-    bassRow:   bassRowMode,
-    transpose: transposeOffset
+    midiCh:        MIDI_CHANNEL,
+    jogMode:       jogPressMode,
+    jogDepth:      jogDepth,
+    bassRow:       bassRowMode,
+    transpose:     transposeOffset,
+    noteColorMode: noteColorMode
   }));
 }
 
@@ -380,8 +398,9 @@ function loadSettings() {
     if (typeof obj.midiCh    === 'number')  MIDI_CHANNEL    = Math.max(0, Math.min(15, obj.midiCh));
     if (typeof obj.jogMode   === 'number')  jogPressMode    = (obj.jogMode === 1) ? JOG_JUMP : JOG_BEND;
     if (typeof obj.jogDepth  === 'number')  jogDepth        = obj.jogDepth < 0 ? -1 : obj.jogDepth > 0 ? 1 : 0;
-    if (typeof obj.bassRow   === 'boolean') bassRowMode     = obj.bassRow;
-    if (typeof obj.transpose === 'number')  transposeOffset = Math.max(TRANSPOSE_MIN, Math.min(TRANSPOSE_MAX, obj.transpose));
+    if (typeof obj.bassRow       === 'boolean') bassRowMode     = obj.bassRow;
+    if (typeof obj.transpose     === 'number')  transposeOffset = Math.max(TRANSPOSE_MIN, Math.min(TRANSPOSE_MAX, obj.transpose));
+    if (typeof obj.noteColorMode === 'boolean') noteColorMode   = obj.noteColorMode;
   } catch (e) {}
 }
 
@@ -553,15 +572,31 @@ function semiHasActive(ts) {
   return false;
 }
 
+// Return the LED color for a pressed pad respecting note-color mode.
+// noteColorMode=false → always LED_PRESSED (original behaviour).
+// noteColorMode=true  → each unique sounding pitch in activeNotes gets a
+// color slot (sorted bass to treble); all twins share the same slot.
+function noteColorFor(note) {
+  if (!noteColorMode) return LED_PRESSED;
+  var semis = {};
+  for (var _nc in activeNotes) semis[soundingSemi(+_nc)] = 1;
+  var sorted = [];
+  for (var _s in semis) sorted.push(+_s);
+  sorted.sort(function(a, b) { return a - b; });
+  var idx = sorted.indexOf(soundingSemi(note));
+  if (idx < 0) return LED_PRESSED;
+  return NOTE_COLORS[idx % NOTE_COLORS.length];
+}
+
 // Light all pads that produce the exact same pitch (isomorphic duplicates).
 function paintTwins(note, on) {
   var ts = soundingSemi(note);
   for (var n = 68; n <= 99; n++) {
     if (soundingSemi(n) !== ts) continue;
     if (on) {
-      padLed(n, LED_PRESSED);
+      padLed(n, noteColorFor(note));
     } else {
-      if (semiHasActive(ts)) padLed(n, LED_PRESSED);
+      if (semiHasActive(ts)) padLed(n, noteColorFor(n));
       else padLed(n, baseColor(n));
     }
   }
@@ -951,9 +986,9 @@ function drawSettings() {
   print(2, 2, 'SETTINGS', 1);
   fill_rect(0, 12, 128, 1, 1);
 
-  // 'Jog press', 'Jog depth', 'Bass row' rows hidden — jog click = transpose reset, no modes.
-  var labels = ['MIDI Ch'];
-  var values = [String(MIDI_CHANNEL + 1)];
+  // One visible setting. Others (MIDI Ch, jog mode, bass row) hidden — no active use.
+  var labels = ['Note col'];
+  var values = [noteColorMode ? 'On' : 'Off'];
 
   for (var i = 0; i < labels.length; i++) {
     var y = 14 + i * 9;
@@ -1148,7 +1183,8 @@ globalThis.init = function() {
   settingsOpen     = false;
   settingsEditing  = false;
   settingsCursor   = 0;
-  // Restore persisted preferences (MIDI channel).
+  noteColorMode    = false;
+  // Restore persisted preferences.
   loadSettings();
   dirty            = true;
   announce('ChordDex. Play pads to detect chords.');
@@ -1166,10 +1202,11 @@ globalThis.tick = function() {
   // Re-assert pressed color every tick so dropped LED commands self-correct.
   for (var _ak in activeNotes) {
     var _an = +_ak;
-    padLed(_an, LED_PRESSED);
+    var _ac = noteColorFor(_an);
+    padLed(_an, _ac);
     var _as = soundingSemi(_an);
     for (var _tw = 68; _tw <= 99; _tw++) {
-      if (_tw !== _an && soundingSemi(_tw) === _as) padLed(_tw, LED_PRESSED);
+      if (_tw !== _an && soundingSemi(_tw) === _as) padLed(_tw, _ac);
     }
   }
   // Reinforce ghosts + their twins after release. Firmware auto-light (green)
@@ -1240,8 +1277,9 @@ globalThis.onMidiMessageInternal = function(msg) {
         if (settingsEditing) {
           // Editing mode: change the value of the current setting
           if (settingsCursor === 0) {
-            // MIDI Ch: step 1-16
-            MIDI_CHANNEL = Math.max(0, Math.min(15, MIDI_CHANNEL + sd));
+            // Note col: toggle On/Off with any jog movement
+            noteColorMode = !noteColorMode;
+            schedulePaintBase();
           }
           // TODO: hidden cursors — interpretation features.
           //   cursor 1: Jog press (Bend/Jump)
@@ -1334,6 +1372,10 @@ globalThis.onMidiMessageInternal = function(msg) {
   // Only handle pad notes (68-99)
   var isPad = (note >= 68 && note <= 99);
 
+  // Settings overlay: swallow pad MIDI so accidental pad taps during nav
+  // don't queue stuck notes / accumulate peakPads while draw() is paused.
+  if (settingsOpen && isPad) return;
+
   if (st === 0x90 && vel > 0) {
     if (isPad) {
       var wasSilent = true;
@@ -1401,10 +1443,12 @@ globalThis.onMidiMessageExternal = function(msg) {
     }
     externalNotes[note] = vel;
     lightExternalPad(note, vel);
+    paintAllNow();  // crush firmware's late green auto-light
     dirty = true;
   } else if (st === 0x80 || (st === 0x90 && vel === 0)) {
     delete externalNotes[note];
     clearExternalPad(note);
+    paintAllNow();
     schedulePaintBase();
     dirty = true;
   } else if (st === 0xB0 && note === 123) {
