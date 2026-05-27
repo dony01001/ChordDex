@@ -87,6 +87,7 @@ var CHORD_PATTERNS = [
   { i: [0,3,7],      n: 'm'       },
   { i: [0,3,6],      n: 'dim'     },
   { i: [0,4,8],      n: 'aug'     },
+  { i: [0,4,6],      n: 'maj(b5)' },  // major triad with flattened 5th
   { i: [0,2,7],      n: 'sus2'    },
   { i: [0,5,7],      n: 'sus4'    },
   // Shell voicings (no 5th) — jazz common, pianist left hand
@@ -100,7 +101,9 @@ var CHORD_PATTERNS = [
 
 var activeNotes   = {};
 var externalNotes = {};   // { midiNote: vel } — notes arriving via USB-A MIDI in
+var externalPadLeds = {}; // { extMidiNote: [padNum,...] } — pads currently lit by ext note
 var extChordPersist = null; // last chord detected from external MIDI (ghost when silent)
+var extBuildingMax  = 0;   // peak ext note count in current burst (mirrors buildingMaxCount)
 var lastVelocity  = 0;
 var lastRawNote   = -1;
 var dirty         = true;
@@ -121,6 +124,7 @@ var LED_OUT     = 0;   // Black — out-of-scale, off
 var LED_PRESSED = 8;   // BrightYellow — pressed pad, Pokédex button
 var LED_GHOST   = 7;   // DimYellow — ghost pads (dimmer than pressed)
 
+
 // Pokeball palette
 var LED_POKE_RED    = 127; // pure red — top half
 var LED_POKE_BLACK  = 0;   // center band
@@ -136,9 +140,100 @@ function padLed(note, vel) {
   move_midi_internal_send([0x09, 0x90, note, vel]);
 }
 
+// Linear semitone shift: find pad whose absSemi == absSemi(origPad) - shiftDelta.
+// No pc wrap — if target absSemi falls outside grid range (9..31), return -1
+// so the ghost slides off-edge like a shift register. Same-row first, then
+// nearest rows, to keep the ghost visually close to the original press.
+function findShiftedPad(origPad, shiftDelta) {
+  var origRow = Math.floor((origPad - 68) / 8);
+  var targetAbs = absSemi(origPad) - shiftDelta;
+  if (targetAbs < 9 || targetAbs > 31) return -1;
+  for (var c = 0; c < 8; c++) {
+    var n = 68 + origRow * 8 + c;
+    if (absSemi(n) === targetAbs) return n;
+  }
+  for (var dr = 1; dr <= 3; dr++) {
+    for (var sgn = 1; sgn >= -1; sgn -= 2) {
+      var r = origRow + sgn * dr;
+      if (r < 0 || r > 3) continue;
+      for (var c2 = 0; c2 < 8; c2++) {
+        var n2 = 68 + r * 8 + c2;
+        if (absSemi(n2) === targetAbs) return n2;
+      }
+    }
+  }
+  return -1;
+}
+
+// All grid pads sharing the given physical absSemi (twins included).
+function findPadsByAbsSemi(target) {
+  var out = [];
+  if (target < 9 || target > 31) return out;
+  for (var n = 68; n <= 99; n++) {
+    if (absSemi(n) === target) out.push(n);
+  }
+  return out;
+}
+
+// Map an external MIDI note to one or more pads (the inverse of padPitch).
+// padPitch = absSemi + transposeOffset + MIDI_BASE_NOTE, so the matching
+// pads have absSemi == extNote - MIDI_BASE_NOTE - transposeOffset.
+function lightExternalPad(extNote, vel) {
+  var pads = findPadsByAbsSemi(extNote - MIDI_BASE_NOTE - transposeOffset);
+  externalPadLeds[extNote] = pads;
+  for (var i = 0; i < pads.length; i++) {
+    var p = pads[i];
+    activeNotes[p] = vel || 100;
+    chordSnapshot[p] = transposeOffset;
+    peakPads[p] = 1;
+    paintTwins(p, true);
+    padLed(p, LED_PRESSED);
+  }
+}
+
+function clearExternalPad(extNote) {
+  var pads = externalPadLeds[extNote] || [];
+  delete externalPadLeds[extNote];
+  for (var i = 0; i < pads.length; i++) {
+    var p = pads[i];
+    delete activeNotes[p];
+    paintTwins(p, false);
+    if (semiHasActive(soundingSemi(p))) padLed(p, LED_PRESSED);
+    else padLed(p, baseColor(p));
+  }
+}
+
+// Re-resolve all ext-note→pad mappings (needed after transposeOffset changes).
+function refreshExternalPads() {
+  for (var en in externalPadLeds) {
+    var oldPads = externalPadLeds[en];
+    for (var i = 0; i < oldPads.length; i++) {
+      var p = oldPads[i];
+      delete activeNotes[p];
+      if (!activeNotes[p]) padLed(p, baseColor(p));
+    }
+  }
+  externalPadLeds = {};
+  for (var en2 in externalNotes) lightExternalPad(+en2, externalNotes[en2]);
+}
+
 function baseColor(note) {
-  // Ghost only on the physical pad the user pressed, not its twins.
-  if (chordPersist && peakPads[note] && !activeNotes[note]) return LED_GHOST;
+  // Multi-pad ghost: each peak pad tracked with its transposeOffset snapshot.
+  // After release + encoder rotate, ghost slides to the pad now holding the
+  // original sounding pitch. Twins (pads sharing absSemi) lit dim only while
+  // user is actively pressing pads, to avoid clutter after release.
+  if (!activeNotes[note] && chordPersist) {
+    var anyActive = false;
+    for (var ack in activeNotes) { anyActive = true; break; }
+    var nAbs = absSemi(note);
+    for (var snap in chordSnapshot) {
+      var delta = transposeOffset - chordSnapshot[snap];
+      var ghost = findShiftedPad(+snap, delta);
+      if (ghost < 0) continue;
+      if (ghost === note) return LED_GHOST;
+      if (anyActive && absSemi(ghost) === nAbs) return LED_GHOST;
+    }
+  }
   var p = pc(note);
   if (p === 0) return LED_ROOT;
   if (SCALE_MAJOR[p]) return LED_SCALE;
@@ -147,6 +242,17 @@ function baseColor(note) {
 
 function paintBase() {
   for (var n = 68; n <= 99; n++) padLed(n, baseColor(n));
+}
+
+// Immediate full repaint respecting activeNotes — used to crush firmware
+// auto-light (green flashes) right after ext-MIDI bursts. Costlier than
+// the progressive paintTick, but deterministic.
+function paintAllNow() {
+  for (var n = 68; n <= 99; n++) {
+    if (activeNotes[n]) padLed(n, LED_PRESSED);
+    else if (semiHasActive(soundingSemi(n))) padLed(n, LED_PRESSED);
+    else padLed(n, baseColor(n));
+  }
 }
 
 // ── Mini chromatic keyboard ───────────────────────────────────────────────
@@ -245,7 +351,7 @@ function paintTick() {
     var note = 68 + i;
     // Preserve held pads and their twin pads (same absolute pitch) with pressed color.
     if (activeNotes[note]) padLed(note, LED_PRESSED);
-    else if (semiHasActive(absSemi(note))) padLed(note, LED_PRESSED);
+    else if (semiHasActive(soundingSemi(note))) padLed(note, LED_PRESSED);
     else padLed(note, baseColor(note));
   }
   paintIndex = end;
@@ -261,14 +367,99 @@ function padsAllOff() {
 // of status (0x09 note on, 0x08 note off). Configure a Move track with the
 // matching MIDI in channel and an instrument to hear sound.
 var MIDI_BASE_NOTE     = 36;  // bottom-left pad (absSemi 9) → MIDI 45 (A2)
-var MIDI_BASE_DEFAULT  = 36;  // reset target
-var MIDI_BASE_MIN      = 0;   // floor: keeps all pads ≥ 0
-var MIDI_BASE_MAX      = 72;  // ceiling: top pad stays ≤ 127
 var MIDI_CHANNEL       = 0;   // 0-15. User-facing ch = MIDI_CHANNEL + 1 (= 1).
 var pitchRefcount  = {};
 
+var SETTINGS_PATH = '/data/UserData/schwung/modules/tools/chorddex/settings.json';
+
+function saveSettings() {
+  if (typeof host_write_file !== 'function') return;
+  host_write_file(SETTINGS_PATH, JSON.stringify({
+    midiCh:        MIDI_CHANNEL,
+    bassRow:       bassRowMode,
+    transpose:     transposeOffset
+  }));
+}
+
+function loadSettings() {
+  if (typeof host_read_file !== 'function') return;
+  try {
+    var raw = host_read_file(SETTINGS_PATH);
+    if (!raw) return;
+    var obj = JSON.parse(raw);
+    if (typeof obj.midiCh  === 'number')  MIDI_CHANNEL = Math.max(0, Math.min(15, obj.midiCh));
+    if (typeof obj.bassRow === 'boolean') bassRowMode  = obj.bassRow;
+    if (typeof obj.transpose     === 'number')  transposeOffset = Math.max(TRANSPOSE_MIN, Math.min(TRANSPOSE_MAX, obj.transpose));
+  } catch (e) {}
+}
+
+// Fretboard transpose (semitones). Shifted by jog wheel (±1/click) and
+// octave +/− buttons (±12). Affects pad colours, chord detection, and
+// MIDI pitch together so the whole fretboard slides in unison.
+var shiftHeld = false;        // true while Shift (CC 49) is held
+var settingsOpen = false;     // true while settings overlay is shown
+var settingsCursor = 0;       // which setting row is highlighted (0-3)
+var settingsEditing = false;  // true while editing a setting's value
+
+// Bass row (TODO: add toggle UI in settings)
+var bassRowMode = false;        // bottom row sounds -12 semitones
+
+var transposeOffset = 0;
+var TRANSPOSE_MIN = -48;
+var TRANSPOSE_MAX = 48;
+
+// Per-row semitone offsets for pedal-steel style tuning.
+// Knobs 1-4 (CC 71-74) bend rows 0-3 (bottom to top) independently.
+var rowOffset = [0, 0, 0, 0];
+var ROW_OFFSET_MIN = -12;
+var ROW_OFFSET_MAX = 12;
+
+// Sounding pitch of a pad in semitones (physical position + all offsets).
+// Use this everywhere pitch matters; keep absSemi() for physical-only logic.
+function soundingSemi(note) {
+  var base = note - 68;
+  var r = Math.floor(base / 8);
+  var c = base - r * 8;
+  var bassOff = (bassRowMode && r === 0) ? -12 : 0;
+  return 9 + r * 5 + c + transposeOffset + rowOffset[r] + bassOff;
+}
+
 function padPitch(note) {
-  return absSemi(note) + MIDI_BASE_NOTE;
+  return soundingSemi(note) + MIDI_BASE_NOTE;
+}
+
+// Live-retune any sustained notes in row rowIdx by delta semitones.
+// Sends MIDI note-off/on pairs so held chords glide without re-pressing.
+function applyRowOffsetDelta(rowIdx, delta) {
+  if (delta === 0) return;
+  var newOff = Math.max(ROW_OFFSET_MIN, Math.min(ROW_OFFSET_MAX, rowOffset[rowIdx] + delta));
+  if (newOff === rowOffset[rowIdx]) return;
+  var ch = rowChannel(68 + rowIdx * 8); // representative pad for this row's channel
+  for (var k in activeNotes) {
+    var n = +k;
+    var base = n - 68;
+    var r = Math.floor(base / 8);
+    if (r !== rowIdx) continue;
+    var phy = 9 + (base - r * 8) + r * 5; // absSemi without offsets or bass
+    var bassOff = (bassRowMode && r === 0) ? -12 : 0;
+    var oldP = phy + rowOffset[rowIdx] + transposeOffset + MIDI_BASE_NOTE + bassOff;
+    var newP = phy + newOff            + transposeOffset + MIDI_BASE_NOTE + bassOff;
+    var oKey = getPitchKey(ch, oldP);
+    var nKey = getPitchKey(ch, newP);
+    if (oldP >= 0 && oldP <= 127) {
+      var oRef = pitchRefcount[oKey] || 0;
+      if (oRef <= 1) { delete pitchRefcount[oKey]; midiOut([0x80 | ch, oldP, 0]); }
+      else pitchRefcount[oKey] = oRef - 1;
+    }
+    if (newP >= 0 && newP <= 127) {
+      var nRef = pitchRefcount[nKey] || 0;
+      pitchRefcount[nKey] = nRef + 1;
+      if (nRef === 0) midiOut([0x90 | ch, newP, activeNotes[k] || 100]);
+    }
+  }
+  rowOffset[rowIdx] = newOff;
+  schedulePaintBase();
+  dirty = true;
 }
 
 function midiOut(msg) {
@@ -282,30 +473,52 @@ function midiOut(msg) {
   try { move_midi_inject_to_move(pkt); } catch (e) {}
 }
 
+function rowChannel() { return MIDI_CHANNEL; }
+function getPitchKey(ch, p) { return p; }
+function decodePitchKey(key) { return { ch: MIDI_CHANNEL, p: key }; }
+
 function sendPitchOn(note, vel) {
   var p = padPitch(note);
   if (p < 0 || p > 127) return;
-  var prev = pitchRefcount[p] || 0;
-  pitchRefcount[p] = prev + 1;
-  if (prev === 0) midiOut([0x90 | MIDI_CHANNEL, p, vel || 100]);
+  var ch = rowChannel(note);
+  var key = getPitchKey(ch, p);
+  var prev = pitchRefcount[key] || 0;
+  pitchRefcount[key] = prev + 1;
+  if (prev === 0) midiOut([0x90 | ch, p, vel || 100]);
 }
 
 function sendPitchOff(note) {
   var p = padPitch(note);
   if (p < 0 || p > 127) return;
-  var prev = pitchRefcount[p] || 0;
+  var ch = rowChannel(note);
+  var key = getPitchKey(ch, p);
+  var prev = pitchRefcount[key] || 0;
   if (prev <= 1) {
-    delete pitchRefcount[p];
-    midiOut([0x80 | MIDI_CHANNEL, p, 0]);
+    delete pitchRefcount[key];
+    midiOut([0x80 | ch, p, 0]);
   } else {
-    pitchRefcount[p] = prev - 1;
+    pitchRefcount[key] = prev - 1;
   }
 }
 
+// Apply the Move's global velocity curve setting to an incoming pad velocity.
+// Tool modules receive raw velocity from hardware — the host C transform only
+// runs for overtake DSP modules — so we replicate it here.
+function applyVelocityCurve(v) {
+  var curve = (typeof host_get_setting === 'function') ? host_get_setting('velocity_curve') : 'linear';
+  if (curve === 'full')        return 127;
+  if (curve === 'exponential') return Math.min(127, Math.round((v * v) / 127));
+  return v; // linear (default)
+}
+
 function flushAllPitches() {
-  for (var pk in pitchRefcount) midiOut([0x80 | MIDI_CHANNEL, +pk, 0]);
+  for (var key in pitchRefcount) {
+    var cp = decodePitchKey(+key);
+    midiOut([0x80 | cp.ch, cp.p, 0]);
+  }
   pitchRefcount = {};
 }
+
 
 // Absolute pitch in semitones (no mod 12) for a pad MIDI number.
 function absSemi(note) {
@@ -317,16 +530,17 @@ function absSemi(note) {
 
 function semiHasActive(ts) {
   for (var k in activeNotes) {
-    if (absSemi(+k) === ts) return true;
+    if (soundingSemi(+k) === ts) return true;
   }
   return false;
 }
 
+
 // Light all pads that produce the exact same pitch (isomorphic duplicates).
 function paintTwins(note, on) {
-  var ts = absSemi(note);
+  var ts = soundingSemi(note);
   for (var n = 68; n <= 99; n++) {
-    if (absSemi(n) !== ts) continue;
+    if (soundingSemi(n) !== ts) continue;
     if (on) {
       padLed(n, LED_PRESSED);
     } else {
@@ -336,13 +550,8 @@ function paintTwins(note, on) {
   }
 }
 
-// Move pad layout: MIDI = 68 + row*8 + col, pitch = A(9) + row*5 + col semitones.
-// Rows are sequential (8 MIDI notes apart) but musically 5 semitones apart.
 function pc(note) {
-  var base = note - 68;
-  var r = Math.floor(base / 8);
-  var c = base - r * 8;
-  return ((9 + r * 5 + c) % 12 + 12) % 12;
+  return (soundingSemi(note) % 12 + 12) % 12;
 }
 
 function setsEqual(a, b) {
@@ -379,7 +588,7 @@ function getChord() {
   if (pcs.length === 1) {
     var nm = NOTE_NAMES[pcs[0]];
     var semiSet = {};
-    for (var si = 0; si < nums.length; si++) semiSet[absSemi(nums[si])] = 1;
+    for (var si = 0; si < nums.length; si++) semiSet[soundingSemi(nums[si])] = 1;
     var distinctSemis = 0;
     for (var ss in semiSet) distinctSemis++;
     if (distinctSemis > 1) {
@@ -390,8 +599,8 @@ function getChord() {
 
   // Two unique pitch classes → name the interval.
   if (pcs.length === 2) {
-    var loSemi = absSemi(nums[0]);
-    var hiSemi = absSemi(nums[nums.length - 1]);
+    var loSemi = soundingSemi(nums[0]);
+    var hiSemi = soundingSemi(nums[nums.length - 1]);
     var span = hiSemi - loSemi;
     var iName = span < INTERVAL_NAMES.length ? INTERVAL_NAMES[span] : ('+' + span);
     return { name: iName, notes: noteNames };
@@ -628,6 +837,7 @@ function bigPrintCentered(y, text, color, scale, dither) {
 // Chord persistence / fade after release.
 // Ghost stays in dither forever until a new chord replaces it.
 var chordPersist = null;         // { name, notes } | null
+var chordSnapshot = {};          // { padNote: transposeOffsetAtPress } — for ghost shift tracking
 var buildingMaxCount = 0;        // peak note count in current press session
 var peakPads = {};               // { midiNote: 1 } — pads lit at peak of current chord
 var lastActiveCount   = 0;
@@ -684,14 +894,67 @@ function speakInterval(name, noteNames) {
   return spoken;
 }
 
+// Octave-position indicator: a 2-pixel strip just above the keyboard.
+//   y=44 — full-width baseline representing the 88-key piano (MIDI 21-108)
+//   y=43 — short marker showing where the current pad range sits on that scale
+// Uses global transposeOffset only (row bends are minor; this is an octave guide).
+function drawOctaveIndicator() {
+  var loMidi = 9  + transposeOffset + MIDI_BASE_NOTE;
+  var hiMidi = 31 + transposeOffset + MIDI_BASE_NOTE;
+  // Map MIDI 21-108 → x 0-127
+  var loX = Math.max(0, Math.min(127, Math.round((loMidi - 21) * 127 / 87)));
+  var hiX = Math.max(0, Math.min(127, Math.round((hiMidi - 21) * 127 / 87)));
+  fill_rect(0,   44, 128,                    1, 1); // baseline — full 88-key span
+  fill_rect(loX, 43, Math.max(2, hiX - loX), 1, 1); // marker — current sounding window
+}
+
+// Row-offset indicator: 4 small bars (one per row, bottom→top) in the gap
+// between note names and keyboard. Dot at center; bar extends up for +offset,
+// down for -offset. Only drawn when at least one row is bent.
+function drawRowOffsets() {
+  var anyOffset = false;
+  for (var ri = 0; ri < 4; ri++) if (rowOffset[ri] !== 0) { anyOffset = true; break; }
+  if (!anyOffset) return;
+  var barW = 4; var gap = 3;
+  var startX = Math.floor((128 - (4 * (barW + gap) - gap)) / 2);
+  var midY = 39; var maxBar = 4;
+  for (var r = 0; r < 4; r++) {
+    var bx = startX + r * (barW + gap);
+    fill_rect(bx, midY, barW, 1, 1);
+    var off = rowOffset[r];
+    if (off > 0) { fill_rect(bx, midY - Math.min(off, maxBar), barW, Math.min(off, maxBar), 1); }
+    else if (off < 0) { fill_rect(bx, midY + 1, barW, Math.min(-off, maxBar), 1); }
+  }
+}
+
+
+function drawSettings() {
+  clear_screen();
+
+  print(2, 2, 'SETTINGS', 1);
+  fill_rect(0, 12, 128, 1, 1);
+
+  // No active settings rows. Menu shell kept for future use.
+
+  fill_rect(0, 55, 128, 1, 1);
+  if (settingsEditing) {
+    print(2, 57, 'jog:val  clk:ok', 1);
+  } else {
+    print(2, 57, 'jog:nav  clk:edit', 1);
+  }
+  print(128 - 9 * 6 - 2, 57, 'back:done', 1);
+}
+
 function draw() {
+  if (settingsOpen) { drawSettings(); dirty = false; return; }
   clear_screen();
 
   // Slim header
   fill_rect(0, 0, 128, 9, 1);
   print(2, 1, 'CHORDDEX', 0);
-  var octShift = Math.round((MIDI_BASE_NOTE - MIDI_BASE_DEFAULT) / 12);
-  var octLabel = octShift === 0 ? '' : (octShift > 0 ? '+' + octShift : '' + octShift);
+  // Show signed semitone shift (e.g. '+3', '-5'). Empty at home.
+  var transLabel = transposeOffset === 0 ? '' :
+                   (transposeOffset > 0 ? '+' + transposeOffset : '' + transposeOffset);
 
   // External MIDI state
   var extCount = 0;
@@ -708,8 +971,8 @@ function draw() {
   // Header right label: EXT badge (ext mode) or octave-shift indicator (pad mode)
   if (useExt) {
     print(128 - 3 * 6 - 2, 1, 'EXT', 0);
-  } else if (octLabel) {
-    print(128 - octLabel.length * 6 - 2, 1, octLabel, 0);
+  } else if (transLabel) {
+    print(128 - transLabel.length * 6 - 2, 1, transLabel, 0);
   }
 
   // Pad chord state machine (runs unconditionally to keep pad state consistent)
@@ -724,17 +987,21 @@ function draw() {
   } else if (activeCount >= buildingMaxCount) {
     // Growing or at peak — normal update.
     var wasGrowing = activeCount > buildingMaxCount;
-    var wasFromSilence = buildingMaxCount === 0;
     buildingMaxCount = activeCount;
     if (chord) {
       chordPersist = { name: chord.name, notes: chord.notes };
-      if (wasGrowing && wasFromSilence) {
-        // Brand new chord after silence — clear old ghosts, fresh peakPads.
+      if (wasGrowing) {
+        // Rebuild peakPads from current active set every time count grows so
+        // the ghost always reflects the most-recent chord, never accumulates
+        // stale pads from earlier in a session.
         peakPads = {};
-        for (var apk in activeNotes) peakPads[apk] = 1;
+        chordSnapshot = {};
+        for (var apk in activeNotes) {
+          peakPads[apk] = 1;
+          chordSnapshot[apk] = transposeOffset;
+        }
+        schedulePaintBase();
       }
-      // peakPads accumulates via onMidiMessageInternal note-on, no rebuild needed.
-      if (wasGrowing) schedulePaintBase();
     }
   } else if (now - releaseDebounceAt >= RELEASE_DEBOUNCE_MS) {
     // Stable lower count for a while — staggered release. Accept new voicing.
@@ -752,9 +1019,17 @@ function draw() {
   if (useExt) {
     // External MIDI mode: display chord from USB-A notes, ignore pad chord
     if (extActive) {
-      var extChord = getChordFromMidi(externalNotes);
-      if (extChord) extChordPersist = extChord;
-      show = extChord;
+      // Only update extChordPersist while note count is at peak or growing —
+      // same logic as buildingMaxCount for pads. Prevents staggered-release
+      // from overwriting the peak chord with a partial (e.g. last note alone).
+      if (extCount >= extBuildingMax) {
+        extBuildingMax = extCount;
+        var extChord = getChordFromMidi(externalNotes);
+        if (extChord) extChordPersist = extChord;
+        show = extChord || extChordPersist;
+      } else {
+        show = extChordPersist;
+      }
       dither = false;
       for (var _en in externalNotes) activePcs[(+_en) % 12] = 1;
     } else {
@@ -769,7 +1044,13 @@ function draw() {
     for (var _kn in activeNotes) activePcs[pc(+_kn)] = 1;
     if (!atPeak && chordPersist) {
       persistPcs = {};
-      for (var _pk in peakPads) persistPcs[pc(+_pk)] = 1;
+      // pc at original press time (snapshot offset), not current transposeOffset,
+      // so the dithered keyboard stays frozen while the encoder slides.
+      for (var _pk in peakPads) {
+        var _snap = (chordSnapshot[_pk] != null) ? chordSnapshot[_pk] : transposeOffset;
+        var _spc  = ((absSemi(+_pk) + _snap) % 12 + 12) % 12;
+        persistPcs[_spc] = 1;
+      }
     }
   }
 
@@ -790,6 +1071,10 @@ function draw() {
     var nw = noteStr.length * 6;
     print(Math.max(2, Math.floor((128 - nw) / 2)), 27, noteStr, 1);
   }
+
+  // Row-offset bars hidden (interpretation feature). Octave strip stays.
+  // drawRowOffsets();
+  drawOctaveIndicator();
 
   // Chromatic keyboard at bottom.
   drawKeyboard(activePcs, persistPcs);
@@ -823,14 +1108,25 @@ globalThis.init = function() {
   activeNotes      = {};
   externalNotes    = {};
   extChordPersist  = null;
+  extBuildingMax   = 0;
+  externalPadLeds  = {};
   lastVelocity     = 0;
   lastRawNote      = -1;
   lastAnnouncedLabel = '';
   chordPersist     = null;
+  chordSnapshot    = {};
   buildingMaxCount = 0;
   lastActiveCount  = 0;
   releaseDebounceAt = 0;
   peakPads         = {};
+  transposeOffset  = 0;
+  rowOffset        = [0, 0, 0, 0];
+  shiftHeld        = false;
+  settingsOpen     = false;
+  settingsEditing  = false;
+  settingsCursor   = 0;
+  // Restore persisted preferences.
+  loadSettings();
   dirty            = true;
   announce('ChordDex. Play pads to detect chords.');
   draw();
@@ -844,15 +1140,12 @@ globalThis.tick = function() {
     dirty = true;
   }
   paintTick();
-  // Re-assert pressed color every tick so dropped LED commands self-correct.
-  for (var _ak in activeNotes) {
-    var _an = +_ak;
-    padLed(_an, LED_PRESSED);
-    var _as = absSemi(_an);
-    for (var _tw = 68; _tw <= 99; _tw++) {
-      if (_tw !== _an && absSemi(_tw) === _as) padLed(_tw, LED_PRESSED);
-    }
-  }
+  // Reinforce all pad LEDs every tick — beats firmware auto-light (green)
+  // which fires asynchronously after note events and overwrites our colors.
+  // paintAllNow covers active notes, their twins, ghost pads, and base scale.
+  // This replaces the old separate active-note + ghost-pad loops; those were
+  // incomplete when peakPads was rebuilt and dropped stale pads mid-session.
+  paintAllNow();
   // Force redraw once the release-debounce window expires so a staggered
   // release transitions without needing another MIDI event.
   if (lastActiveCount > 0 && lastActiveCount < buildingMaxCount &&
@@ -869,20 +1162,124 @@ globalThis.onMidiMessageInternal = function(msg) {
   var note = msg[1];
   var vel  = msg.length > 2 ? msg[2] : 0;
 
-  // Back button (CC 51) — flush notes then return to Tools menu.
+  // Back button (CC 51) — in settings: close settings; otherwise exit module.
   if (st === 0xB0 && note === 51 && vel === 127) {
+    if (settingsOpen) {
+      settingsOpen = false;
+      settingsEditing = false;
+      saveSettings();
+      dirty = true;
+      return;
+    }
+    saveSettings();
     flushAllPitches();
     if (typeof host_return_to_menu === 'function') host_return_to_menu();
     else if (typeof host_exit_module === 'function') host_exit_module();
     return;
   }
 
-  // Octave +/- keys (CC 55 = up, CC 54 = down) — shift MIDI_BASE_NOTE by 12.
+  // Shift key (CC 49) — track hold state; firmware also receives it via button_passthrough
+  // so all native shift+button combos (shift+play, shift+capture, shift+rec, etc.) work.
+  if (st === 0xB0 && note === 49) {
+    shiftHeld = vel > 0;
+    return;
+  }
+
+
+  // Jog wheel (CC 14) — in settings: change MIDI channel; otherwise shift fretboard.
+  // Ignored while jog button is held (prevents accidental transpose during bend).
+  // Ignored while shift is held so native Move shift+jog combos reach firmware unblocked.
+  // Relative encoding: 1-63 = clockwise (+), 65-127 = counter-clockwise (−).
+  if (st === 0xB0 && note === 14) {
+    if (settingsOpen) {
+      var rawS = vel;
+      var sd = (rawS >= 1 && rawS <= 63) ? 1 : (rawS >= 65 && rawS <= 127) ? -1 : 0;
+      if (sd !== 0) {
+        if (settingsEditing) {
+          // Editing mode: change the value of the current setting
+          // No editable settings currently.
+          // TODO: hidden cursors — interpretation features.
+          //   cursor 1: Jog press (Bend/Jump)
+          //   cursor 2: Jog depth (Down/Off/Up)
+          //   cursor 3: Bass row (toggle -12 on row 0)
+        } else {
+          // Browse mode: scroll cursor (1 row visible; others hidden as interpretation features)
+          settingsCursor = 0;
+        }
+        dirty = true;
+      }
+      return;
+    }
+    if (shiftHeld) return;
+    var raw = vel;
+    var jdelta = (raw >= 1 && raw <= 63) ? raw : (raw >= 65 && raw <= 127) ? -(128 - raw) : 0;
+    if (jdelta !== 0) {
+      flushAllPitches();
+      activeNotes = {};
+      buildingMaxCount = 0;
+      // Keep peakPads / chordSnapshot / chordPersist so ghost slides with the transpose.
+      transposeOffset = Math.max(TRANSPOSE_MIN, Math.min(TRANSPOSE_MAX, transposeOffset + jdelta));
+      refreshExternalPads();
+      schedulePaintBase();
+      dirty = true;
+    }
+    return;
+  }
+
+  // TODO: Knobs 1-4 (CC 71-74) — per-row semitone offset (pedal-steel).
+  // Interpretation feature, not didactic. Code retained (applyRowOffsetDelta, drawRowOffsets,
+  // rowOffset[], soundingSemi reads rowOffset) so re-enabling is a single uncomment.
+  // if (st === 0xB0 && note >= 71 && note <= 74) {
+  //   var rowIdx = note - 71;
+  //   var raw2 = vel;
+  //   var kd = (raw2 >= 1 && raw2 <= 63) ? raw2 : (raw2 >= 65 && raw2 <= 127) ? -(128 - raw2) : 0;
+  //   applyRowOffsetDelta(rowIdx, kd);
+  //   return;
+  // }
+
+  // Octave +/- keys (CC 55 = up, CC 54 = down) — shift fretboard by 12 semitones.
   if (st === 0xB0 && (note === 55 || note === 54) && vel > 0) {
     flushAllPitches();
+    activeNotes = {};
+    buildingMaxCount = 0;
+    // Keep ghost state so the last chord slides ±12 with the octave shift.
     var delta = (note === 55) ? 12 : -12;
-    MIDI_BASE_NOTE = Math.max(MIDI_BASE_MIN, Math.min(MIDI_BASE_MAX, MIDI_BASE_NOTE + delta));
+    transposeOffset = Math.max(TRANSPOSE_MIN, Math.min(TRANSPOSE_MAX, transposeOffset + delta));
+    refreshExternalPads();
+    schedulePaintBase();
     dirty = true;
+    return;
+  }
+
+  // Jog wheel click (CC 3):
+  //   Shift + press  → open / close settings page.
+  //   Press in settings (no shift) → toggle editing.
+  //   Plain press (no shift, no settings) → reset transposeOffset to 0.
+  // Must be checked before the note < 10 guard since CC 3 < 10.
+  if (st === 0xB0 && note === 3) {
+    if (shiftHeld && vel > 0) {
+      settingsOpen = !settingsOpen;
+      if (!settingsOpen) { saveSettings(); settingsEditing = false; }
+      dirty = true;
+      return;
+    }
+    if (settingsOpen) {
+      if (vel > 0) {
+        settingsEditing = !settingsEditing;
+        dirty = true;
+      }
+      return;
+    }
+    if (vel > 0 && transposeOffset !== 0) {
+      flushAllPitches();
+      activeNotes = {};
+      buildingMaxCount = 0;
+      // Keep ghost state so reset slides the last chord back to home position.
+      transposeOffset = 0;
+      refreshExternalPads();
+      schedulePaintBase();
+      dirty = true;
+    }
     return;
   }
 
@@ -892,22 +1289,42 @@ globalThis.onMidiMessageInternal = function(msg) {
   // Only handle pad notes (68-99)
   var isPad = (note >= 68 && note <= 99);
 
+  // Settings overlay: swallow pad MIDI so accidental pad taps during nav
+  // don't queue stuck notes / accumulate peakPads while draw() is paused.
+  if (settingsOpen && isPad) return;
+
   if (st === 0x90 && vel > 0) {
     if (isPad) {
-      activeNotes[note] = vel;
+      var wasSilent = true;
+      for (var _ack in activeNotes) { wasSilent = false; break; }
+      if (wasSilent) {
+        // New physical chord — discard ext ghost so it doesn't take over after release.
+        extChordPersist = null;
+        externalNotes = {};
+        for (var _exn in externalPadLeds) {
+          var _exp = externalPadLeds[_exn];
+          for (var _ei = 0; _ei < _exp.length; _ei++) delete activeNotes[_exp[_ei]];
+        }
+        externalPadLeds = {};
+      }
+      var tvel = applyVelocityCurve(vel);
+      activeNotes[note] = tvel;
       peakPads[note] = 1;       // immediate ghost tracking (don't wait for draw)
-      lastVelocity = vel;
+      chordSnapshot[note] = transposeOffset;  // snapshot for ghost-shift tracking
+      lastVelocity = tvel;
       lastRawNote  = note;
-      sendPitchOn(note, vel);   // MIDI first — LED call below queues after
-      paintTwins(note, true);   // wins any auto-light the Move applies on MIDI in
+      sendPitchOn(note, tvel);
+      paintTwins(note, true);
+      paintAllNow();  // crush firmware green auto-light (fires after note-on)
       dirty = true;
     }
 
   } else if (st === 0x80 || (st === 0x90 && vel === 0)) {
     if (isPad) {
       delete activeNotes[note];
-      sendPitchOff(note);       // MIDI first
-      paintTwins(note, false);  // then re-assert correct LED color
+      sendPitchOff(note);
+      paintTwins(note, false);
+      paintAllNow();  // crush firmware green auto-light (fires after note-off too)
       dirty = true;
     }
 
@@ -931,14 +1348,33 @@ globalThis.onMidiMessageExternal = function(msg) {
   var vel  = msg.length > 2 ? msg[2] : 0;
 
   if (st === 0x90 && vel > 0) {
+    var wasExtSilent = true;
+    for (var _en0 in externalNotes) { wasExtSilent = false; break; }
+    if (wasExtSilent) {
+      // New ext burst: clear physical chord state so ext takes over the grid.
+      extBuildingMax = 0;
+      flushAllPitches();
+      activeNotes = {};
+      chordSnapshot = {};
+      peakPads = {};
+      chordPersist = null;
+      buildingMaxCount = 0;
+      schedulePaintBase();
+    }
     externalNotes[note] = vel;
+    lightExternalPad(note, vel);
+    paintAllNow();  // crush firmware's late green auto-light
     dirty = true;
   } else if (st === 0x80 || (st === 0x90 && vel === 0)) {
     delete externalNotes[note];
+    clearExternalPad(note);
+    paintAllNow();
+    schedulePaintBase();
     dirty = true;
   } else if (st === 0xB0 && note === 123) {
-    // All notes off
     externalNotes = {};
+    for (var en in externalPadLeds) clearExternalPad(+en);
+    externalPadLeds = {};
     dirty = true;
   }
 };
