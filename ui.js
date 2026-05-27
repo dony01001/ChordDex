@@ -1398,16 +1398,18 @@ globalThis.onMidiMessageInternal = function(msg) {
       chordSnapshot[note] = transposeOffset;  // snapshot for ghost-shift tracking
       lastVelocity = tvel;
       lastRawNote  = note;
-      sendPitchOn(note, tvel);  // MIDI first — LED call below queues after
-      paintTwins(note, true);   // wins any auto-light the Move applies on MIDI in
+      sendPitchOn(note, tvel);
+      paintTwins(note, true);
+      paintAllNow();  // crush firmware green auto-light (fires after note-on)
       dirty = true;
     }
 
   } else if (st === 0x80 || (st === 0x90 && vel === 0)) {
     if (isPad) {
       delete activeNotes[note];
-      sendPitchOff(note);       // MIDI first
-      paintTwins(note, false);  // then re-assert correct LED color
+      sendPitchOff(note);
+      paintTwins(note, false);
+      paintAllNow();  // crush firmware green auto-light (fires after note-off too)
       dirty = true;
     }
 
