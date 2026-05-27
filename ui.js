@@ -916,11 +916,8 @@ function speakInterval(name, noteNames) {
 //   y=43 — short marker showing where the current pad range sits on that scale
 // Uses global transposeOffset only (row bends are minor; this is an octave guide).
 function drawOctaveIndicator() {
-  // While jog bend is active, show marker 12 semitones lower so the display
-  // tracks the sounding pitch rather than the notional transpose position.
-  var bendOff = jogBendActive ? pitchBendDir : 0;
-  var loMidi = 9  + transposeOffset + bendOff + MIDI_BASE_NOTE;
-  var hiMidi = 31 + transposeOffset + bendOff + MIDI_BASE_NOTE;
+  var loMidi = 9  + transposeOffset + MIDI_BASE_NOTE;
+  var hiMidi = 31 + transposeOffset + MIDI_BASE_NOTE;
   // Map MIDI 21-108 → x 0-127
   var loX = Math.max(0, Math.min(127, Math.round((loMidi - 21) * 127 / 87)));
   var hiX = Math.max(0, Math.min(127, Math.round((hiMidi - 21) * 127 / 87)));
@@ -984,10 +981,9 @@ function draw() {
   // Slim header
   fill_rect(0, 0, 128, 9, 1);
   print(2, 1, 'CHORDDEX', 0);
-  // Show the bottom-left pad's note name when the fretboard is transposed.
-  // Bottom-left pad is A at transposeOffset=0; label stays empty at default.
-  var lowestPc = ((9 + transposeOffset) % 12 + 12) % 12;
-  var transLabel = transposeOffset === 0 ? '' : NOTE_NAMES[lowestPc];
+  // Show signed semitone shift (e.g. '+3', '-5'). Empty at home.
+  var transLabel = transposeOffset === 0 ? '' :
+                   (transposeOffset > 0 ? '+' + transposeOffset : '' + transposeOffset);
 
   // External MIDI state
   var extCount = 0;
@@ -1069,7 +1065,13 @@ function draw() {
     for (var _kn in activeNotes) activePcs[pc(+_kn)] = 1;
     if (!atPeak && chordPersist) {
       persistPcs = {};
-      for (var _pk in peakPads) persistPcs[pc(+_pk)] = 1;
+      // pc at original press time (snapshot offset), not current transposeOffset,
+      // so the dithered keyboard stays frozen while the encoder slides.
+      for (var _pk in peakPads) {
+        var _snap = (chordSnapshot[_pk] != null) ? chordSnapshot[_pk] : transposeOffset;
+        var _spc  = ((absSemi(+_pk) + _snap) % 12 + 12) % 12;
+        persistPcs[_spc] = 1;
+      }
     }
   }
 
@@ -1146,7 +1148,7 @@ globalThis.init = function() {
   settingsOpen     = false;
   settingsEditing  = false;
   settingsCursor   = 0;
-  // Restore persisted preferences (MIDI channel, jog mode, bass row).
+  // Restore persisted preferences (MIDI channel).
   loadSettings();
   dirty            = true;
   announce('ChordDex. Play pads to detect chords.');
@@ -1168,6 +1170,22 @@ globalThis.tick = function() {
     var _as = soundingSemi(_an);
     for (var _tw = 68; _tw <= 99; _tw++) {
       if (_tw !== _an && soundingSemi(_tw) === _as) padLed(_tw, LED_PRESSED);
+    }
+  }
+  // Reinforce ghosts + their twins after release. Firmware auto-light (green)
+  // fires late on note-off and would otherwise win the race, especially on
+  // out-of-scale pads whose baseColor is OFF. Cover the snap pad AND every
+  // pad sharing its sounding pitch.
+  if (chordPersist) {
+    for (var _pk in peakPads) {
+      var _pn = +_pk;
+      if (activeNotes[_pn]) continue;
+      var _ps = soundingSemi(_pn);
+      for (var _tt = 68; _tt <= 99; _tt++) {
+        if (_tt === _pn || soundingSemi(_tt) === _ps) {
+          if (!activeNotes[_tt]) padLed(_tt, baseColor(_tt));
+        }
+      }
     }
   }
   // Force redraw once the release-debounce window expires so a staggered
@@ -1209,26 +1227,6 @@ globalThis.onMidiMessageInternal = function(msg) {
     return;
   }
 
-  // Left/Right arrows (CC 62 / 63) — Shift+arrow = full pitch-bend down/up while held.
-  // Plain arrows pass through to firmware (in module.json button_passthrough) for nav.
-  if (st === 0xB0 && (note === 62 || note === 63)) {
-    if (shiftHeld) {
-      var dir = (note === 62) ? -1 : 1;
-      if (vel > 0 && !jogBendActive) {
-        jogBendActive = true;
-        pitchBendDir  = dir;
-        if (dir < 0) midiOut([0xE0 | MIDI_CHANNEL, 0, 0]);          // full bend down
-        else         midiOut([0xE0 | MIDI_CHANNEL, 0x7F, 0x7F]);    // full bend up
-        dirty = true;
-      } else if (vel === 0 && jogBendActive && pitchBendDir === dir) {
-        jogBendActive = false;
-        pitchBendDir  = 0;
-        midiOut([0xE0 | MIDI_CHANNEL, 0, 64]);                       // centre
-        dirty = true;
-      }
-    }
-    return;
-  }
 
   // Jog wheel (CC 14) — in settings: change MIDI channel; otherwise shift fretboard.
   // Ignored while jog button is held (prevents accidental transpose during bend).
