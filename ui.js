@@ -87,6 +87,7 @@ var CHORD_PATTERNS = [
   { i: [0,3,7],      n: 'm'       },
   { i: [0,3,6],      n: 'dim'     },
   { i: [0,4,8],      n: 'aug'     },
+  { i: [0,4,6],      n: 'maj(b5)' },  // major triad with flattened 5th
   { i: [0,2,7],      n: 'sus2'    },
   { i: [0,5,7],      n: 'sus4'    },
   // Shell voicings (no 5th) — jazz common, pianist left hand
@@ -106,8 +107,6 @@ var extBuildingMax  = 0;   // peak ext note count in current burst (mirrors buil
 var lastVelocity  = 0;
 var lastRawNote   = -1;
 var dirty         = true;
-var jogBendActive = false; // true while pitch-bend is engaged (Shift+arrow)
-var pitchBendDir  = 0;     // direction of active pitch bend: -1 down, +1 up, 0 idle
 var _needsInitPaint  = true;   // paint LEDs on first tick (init() padLed sends may be dropped)
 
 // Progressive LED paint state (avoid flooding internal MIDI queue at init).
@@ -377,8 +376,6 @@ function saveSettings() {
   if (typeof host_write_file !== 'function') return;
   host_write_file(SETTINGS_PATH, JSON.stringify({
     midiCh:        MIDI_CHANNEL,
-    jogMode:       jogPressMode,
-    jogDepth:      jogDepth,
     bassRow:       bassRowMode,
     transpose:     transposeOffset
   }));
@@ -390,10 +387,8 @@ function loadSettings() {
     var raw = host_read_file(SETTINGS_PATH);
     if (!raw) return;
     var obj = JSON.parse(raw);
-    if (typeof obj.midiCh    === 'number')  MIDI_CHANNEL    = Math.max(0, Math.min(15, obj.midiCh));
-    if (typeof obj.jogMode   === 'number')  jogPressMode    = (obj.jogMode === 1) ? JOG_JUMP : JOG_BEND;
-    if (typeof obj.jogDepth  === 'number')  jogDepth        = obj.jogDepth < 0 ? -1 : obj.jogDepth > 0 ? 1 : 0;
-    if (typeof obj.bassRow       === 'boolean') bassRowMode     = obj.bassRow;
+    if (typeof obj.midiCh  === 'number')  MIDI_CHANNEL = Math.max(0, Math.min(15, obj.midiCh));
+    if (typeof obj.bassRow === 'boolean') bassRowMode  = obj.bassRow;
     if (typeof obj.transpose     === 'number')  transposeOffset = Math.max(TRANSPOSE_MIN, Math.min(TRANSPOSE_MAX, obj.transpose));
   } catch (e) {}
 }
@@ -406,17 +401,8 @@ var settingsOpen = false;     // true while settings overlay is shown
 var settingsCursor = 0;       // which setting row is highlighted (0-3)
 var settingsEditing = false;  // true while editing a setting's value
 
-// Jog-press modes
-var JOG_BEND = 0, JOG_JUMP = 1;
-var jogPressMode = JOG_BEND;  // 0=pitch-wheel, 1=note retrigger
-var jogDepth = -1;            // bend/jump direction: -1=down, 0=off, +1=up
-var JOG_DEPTH_MIN = -1, JOG_DEPTH_MAX = 1;
-
-// Bass row
+// Bass row (TODO: add toggle UI in settings)
 var bassRowMode = false;        // bottom row sounds -12 semitones
-
-// Jump mode state
-var jogJumpActive = false;      // true while jog held in JUMP mode
 
 var transposeOffset = 0;
 var TRANSPOSE_MIN = -48;
@@ -493,7 +479,6 @@ function decodePitchKey(key) { return { ch: MIDI_CHANNEL, p: key }; }
 
 function sendPitchOn(note, vel) {
   var p = padPitch(note);
-  if (jogJumpActive) p += jogDepth;
   if (p < 0 || p > 127) return;
   var ch = rowChannel(note);
   var key = getPitchKey(ch, p);
@@ -504,7 +489,6 @@ function sendPitchOn(note, vel) {
 
 function sendPitchOff(note) {
   var p = padPitch(note);
-  if (jogJumpActive) p += jogDepth;
   if (p < 0 || p > 127) return;
   var ch = rowChannel(note);
   var key = getPitchKey(ch, p);
@@ -533,23 +517,8 @@ function flushAllPitches() {
     midiOut([0x80 | cp.ch, cp.p, 0]);
   }
   pitchRefcount = {};
-  midiOut([0xE0 | MIDI_CHANNEL, 0, 64]); // reset pitch bend to centre
-  jogBendActive = false;
-  pitchBendDir  = 0;
-  jogJumpActive = false;
 }
 
-// Re-trigger all currently held pads at the right pitch.
-// Used when toggling jump mode on/off so held chords jump smoothly.
-function retriggerAllActive(newJogJumpActive) {
-  for (var key in pitchRefcount) {
-    var cp = decodePitchKey(+key);
-    midiOut([0x80 | cp.ch, cp.p, 0]);
-  }
-  pitchRefcount = {};
-  jogJumpActive = newJogJumpActive;
-  for (var ak in activeNotes) sendPitchOn(+ak, activeNotes[ak]);
-}
 
 // Absolute pitch in semitones (no mod 12) for a pad MIDI number.
 function absSemi(note) {
@@ -1152,9 +1121,6 @@ globalThis.init = function() {
   peakPads         = {};
   transposeOffset  = 0;
   rowOffset        = [0, 0, 0, 0];
-  jogBendActive    = false;
-  pitchBendDir     = 0;
-  jogJumpActive    = false;
   shiftHeld        = false;
   settingsOpen     = false;
   settingsEditing  = false;
@@ -1244,7 +1210,7 @@ globalThis.onMidiMessageInternal = function(msg) {
       }
       return;
     }
-    if (jogBendActive || shiftHeld) return;
+    if (shiftHeld) return;
     var raw = vel;
     var jdelta = (raw >= 1 && raw <= 63) ? raw : (raw >= 65 && raw <= 127) ? -(128 - raw) : 0;
     if (jdelta !== 0) {
