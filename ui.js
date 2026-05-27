@@ -124,11 +124,15 @@ var LED_OUT     = 0;   // Black — out-of-scale, off
 var LED_PRESSED = 8;   // BrightYellow — pressed pad, Pokédex button
 var LED_GHOST   = 7;   // DimYellow — ghost pads (dimmer than pressed)
 
-// Note-color mode: each unique sounding pitch in the chord gets a distinct color.
-// Colors assigned bass→treble. Twins (same sounding semi) share the same slot.
+// Note-color mode: each pressed note gets a color fixed to its pitch class.
+// C=white, D=red, E=green, F=yellow, G=cyan, A=orange, B=purple.
+// Sharps/flats share the lower neighbor's color. Stable across chord changes.
 var noteColorMode = false;
-var NOTE_COLORS = [120, 127, 126, 8, 36, 49, 79];
-//                 wht  red  grn  yel  cyn  org  pur  (approx Move LED palette)
+var NOTE_COLORS     = [120, 127, 126,  8, 36, 49, 79];
+var NOTE_COLORS_DIM = [  7,   1,  21,  7, 29, 40, 53];
+//                     wht  red  grn  yel cyn  org pur   (bright / dim pairs, approx)
+// PC → color index: C C# D D# E  F F# G G# A A# B
+var PC_COLOR_IDX    = [ 0,  0, 1,  1, 2, 3,  3, 4,  4, 5,  5, 6];
 
 // Pokeball palette
 var LED_POKE_RED    = 127; // pure red — top half
@@ -235,8 +239,8 @@ function baseColor(note) {
       var delta = transposeOffset - chordSnapshot[snap];
       var ghost = findShiftedPad(+snap, delta);
       if (ghost < 0) continue;
-      if (ghost === note) return LED_GHOST;
-      if (anyActive && absSemi(ghost) === nAbs) return LED_GHOST;
+      if (ghost === note) return noteColorMode ? noteColorDimFor(note) : LED_GHOST;
+      if (anyActive && absSemi(ghost) === nAbs) return noteColorMode ? noteColorDimFor(note) : LED_GHOST;
     }
   }
   var p = pc(note);
@@ -574,18 +578,16 @@ function semiHasActive(ts) {
 
 // Return the LED color for a pressed pad respecting note-color mode.
 // noteColorMode=false → always LED_PRESSED (original behaviour).
-// noteColorMode=true  → each unique sounding pitch in activeNotes gets a
-// color slot (sorted bass to treble); all twins share the same slot.
+// noteColorMode=true  → color fixed to pitch class (C=wht, D=red … B=pur).
+// Stable: adding more notes to a chord never changes existing notes' colors.
 function noteColorFor(note) {
   if (!noteColorMode) return LED_PRESSED;
-  var semis = {};
-  for (var _nc in activeNotes) semis[soundingSemi(+_nc)] = 1;
-  var sorted = [];
-  for (var _s in semis) sorted.push(+_s);
-  sorted.sort(function(a, b) { return a - b; });
-  var idx = sorted.indexOf(soundingSemi(note));
-  if (idx < 0) return LED_PRESSED;
-  return NOTE_COLORS[idx % NOTE_COLORS.length];
+  return NOTE_COLORS[PC_COLOR_IDX[pc(note)]];
+}
+
+// Dim variant of a note's color — used for ghost (released) pads.
+function noteColorDimFor(note) {
+  return NOTE_COLORS_DIM[PC_COLOR_IDX[pc(note)]];
 }
 
 // Light all pads that produce the exact same pitch (isomorphic duplicates).
@@ -1051,21 +1053,21 @@ function draw() {
   } else if (activeCount >= buildingMaxCount) {
     // Growing or at peak — normal update.
     var wasGrowing = activeCount > buildingMaxCount;
-    var wasFromSilence = buildingMaxCount === 0;
     buildingMaxCount = activeCount;
     if (chord) {
       chordPersist = { name: chord.name, notes: chord.notes };
-      if (wasGrowing && wasFromSilence) {
-        // Brand new chord after silence — clear old ghosts, fresh peakPads.
+      if (wasGrowing) {
+        // Rebuild peakPads from current active set every time count grows so
+        // the ghost always reflects the most-recent chord, never accumulates
+        // stale pads from earlier in a session.
         peakPads = {};
         chordSnapshot = {};
         for (var apk in activeNotes) {
           peakPads[apk] = 1;
           chordSnapshot[apk] = transposeOffset;
         }
+        schedulePaintBase();
       }
-      // peakPads accumulates via onMidiMessageInternal note-on, no rebuild needed.
-      if (wasGrowing) schedulePaintBase();
     }
   } else if (now - releaseDebounceAt >= RELEASE_DEBOUNCE_MS) {
     // Stable lower count for a while — staggered release. Accept new voicing.
