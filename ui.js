@@ -34,9 +34,23 @@ var INTERVAL_NAMES = [
 // All intervals mod 12. Patterns are pitch-class sets, not voicings.
 // Order matters only for tie-breaking when multiple patterns match.
 var CHORD_PATTERNS = [
+  // 7-note diatonic 13th chords (full modal stacks)
+  { i: [0,2,4,5,7,9,11], n: 'maj13'     },  // Ionian — Cmaj13
+  { i: [0,2,3,5,7,9,10], n: 'm13'       },  // Dorian — Dm13
+  { i: [0,1,3,5,7,8,10], n: 'm13b9'     },  // Phrygian
+  { i: [0,2,4,6,7,9,11], n: 'maj13#11'  },  // Lydian
+  { i: [0,2,4,5,7,9,10], n: '13'        },  // Mixolydian — G13 full
+  { i: [0,2,3,5,7,8,10], n: 'm11b13'    },  // Aeolian
+  { i: [0,1,3,5,6,8,10], n: 'm11b5b13'  },  // Locrian
   // 6-note extensions
-  { i: [0,2,4,5,7,11], n: 'maj11' },
-  { i: [0,2,4,5,11],   n: 'maj11' },  // no 5th
+  { i: [0,2,4,5,7,11], n: 'maj11'    },
+  { i: [0,2,4,5,11],   n: 'maj11'    },  // no 5th
+  { i: [0,2,3,5,7,10], n: 'm11'      },  // full m11 with 9th
+  { i: [0,2,4,5,7,10], n: '11'       },  // full dom 11 with 3rd
+  { i: [0,2,4,6,7,11], n: 'maj9#11'  },  // Lydian maj9
+  { i: [0,2,4,6,11],   n: 'maj9#11'  },  // no 5th
+  { i: [0,1,3,5,7,10], n: 'm11b9'    },  // Phrygian m11
+  { i: [0,2,4,5,9,11], n: 'maj13'    },  // maj13 no 5th, with 9 and 11
   // 5-note (9ths/11ths/13ths)
   { i: [0,2,4,7,10], n: '9'     },
   { i: [0,2,4,10],   n: '9'     },  // no 5th
@@ -46,6 +60,9 @@ var CHORD_PATTERNS = [
   { i: [0,2,3,10],   n: 'm9'    },  // no 5th
   { i: [0,1,4,7,10], n: '7b9'   },
   { i: [0,1,4,10],   n: '7b9'   },  // no 5th
+  { i: [0,1,3,7,10], n: 'm7b9'  },
+  { i: [0,1,3,10],   n: 'm7b9'  },  // no 5th
+  { i: [0,1,3,6,10], n: 'm7b5b9' },
   { i: [0,3,4,7,10], n: '7#9'   },
   { i: [0,3,4,10],   n: '7#9'   },  // no 5th
   { i: [0,2,4,6,10], n: '9b5'   },
@@ -95,8 +112,15 @@ var CHORD_PATTERNS = [
   { i: [0,4,10],     n: '7'       },
   { i: [0,3,10],     n: 'm7'      },
   { i: [0,3,11],     n: 'mM7'     },
-  // Dyads
-  { i: [0,7],        n: '5'       },
+  // Dyads — only matched when octave-doubled (else fall through to interval name).
+  { i: [0,7],        n: '5'         },  // power chord (P5)
+  { i: [0,3],        n: 'm(no5)'    },  // minor 3rd dyad
+  { i: [0,4],        n: '(no5)'     },  // major 3rd dyad
+  { i: [0,10],       n: '7(no3,5)'  },  // dom7 shell, no 3rd no 5th
+  { i: [0,11],       n: 'maj7(no3,5)' }, // maj7 shell
+  { i: [0,5],        n: 'sus4(no5)' },
+  { i: [0,2],        n: 'sus2(no5)' },
+  { i: [0,6],        n: 'b5'        },  // tritone dyad
 ];
 
 var activeNotes   = {};
@@ -104,6 +128,7 @@ var externalNotes = {};   // { midiNote: vel } — notes arriving via USB-A MIDI
 var externalPadLeds = {}; // { extMidiNote: [padNum,...] } — pads currently lit by ext note
 var extChordPersist = null; // last chord detected from external MIDI (ghost when silent)
 var extBuildingMax  = 0;   // peak ext note count in current burst (mirrors buildingMaxCount)
+var extPeakPcs      = null; // pc set at peak ext count — for ghost keyboard dither
 var lastVelocity  = 0;
 var lastRawNote   = -1;
 var dirty         = true;
@@ -554,6 +579,24 @@ function pc(note) {
   return (soundingSemi(note) % 12 + 12) % 12;
 }
 
+// Quality tier for pattern matching: triads/7ths beat 6/no5 shells so first-
+// inversion triads (e.g. F+D+A) render as slash chord (Dm/F), not F6(no5).
+function patQuality(pat) {
+  if (pat.length === 3) {
+    var k3 = pat.join(',');
+    if (k3 === '0,3,7' || k3 === '0,4,7' || k3 === '0,3,6' || k3 === '0,4,8'
+        || k3 === '0,2,7' || k3 === '0,5,7' || k3 === '0,4,6') return 3;
+    return 1;  // 6-no5, shells, etc.
+  }
+  if (pat.length === 4) {
+    // 7ths and 6ths: canonical 4-note chords.
+    if (pat.indexOf(10) >= 0 || pat.indexOf(11) >= 0) return 2;  // any 7th
+    if (pat.indexOf(9) >= 0) return 2;  // 6 / m6
+    return 1;
+  }
+  return 1;
+}
+
 function setsEqual(a, b) {
   if (a.length !== b.length) return false;
   for (var i = 0; i < a.length; i++) if (b.indexOf(a[i]) === -1) return false;
@@ -597,8 +640,9 @@ function getChord() {
     return { name: nm, notes: [nm] };
   }
 
-  // Two unique pitch classes → name the interval.
-  if (pcs.length === 2) {
+  // Two unique pitch classes → name the interval, UNLESS octave doubling is
+  // present (e.g. C2+C3+G) — then prefer chord pattern (power chord C5, etc.).
+  if (pcs.length === 2 && nums.length === pcs.length) {
     var loSemi = soundingSemi(nums[0]);
     var hiSemi = soundingSemi(nums[nums.length - 1]);
     var span = hiSemi - loSemi;
@@ -606,7 +650,7 @@ function getChord() {
     return { name: iName, notes: noteNames };
   }
 
-  // Exact pc-set match; prefer root == bass, then larger pattern.
+  // Exact pc-set match; score by quality tier, then bass-match, then size.
   var best = null;
   for (var ri = 0; ri < pcs.length; ri++) {
     var root = pcs[ri];
@@ -617,11 +661,11 @@ function getChord() {
       var pat = CHORD_PATTERNS[pi].i;
       if (!setsEqual(pat, ivs)) continue;
 
-      var priority = (root === bassPc ? 2 : 1);
-      if (!best
-          || priority > best.priority
-          || (priority === best.priority && pat.length > best.pat.length)) {
-        best = { root: root, pat: pat, name: CHORD_PATTERNS[pi].n, priority: priority };
+      var score = patQuality(pat) * 100
+                + (root === bassPc ? 10 : 0)
+                + pat.length;
+      if (!best || score > best.score) {
+        best = { root: root, pat: pat, name: CHORD_PATTERNS[pi].n, score: score };
       }
     }
   }
@@ -662,6 +706,15 @@ function getChord() {
     return { name: lbl, notes: noteNames };
   }
 
+  // 2 pcs with octave doubling but no chord pattern matched → fall back to interval.
+  if (pcs.length === 2) {
+    var loSemi2 = soundingSemi(nums[0]);
+    var hiSemi2 = soundingSemi(nums[nums.length - 1]);
+    var span2 = hiSemi2 - loSemi2;
+    var iName2 = span2 < INTERVAL_NAMES.length ? INTERVAL_NAMES[span2] : ('+' + span2);
+    return { name: iName2, notes: noteNames };
+  }
+
   return { name: '?', notes: noteNames };
 }
 
@@ -698,7 +751,7 @@ function getChordFromMidi(notesMap) {
     return { name: nm + (cnt > 1 ? ' Octave' : ''), notes: [nm] };
   }
 
-  if (pcs.length === 2) {
+  if (pcs.length === 2 && nums.length === pcs.length) {
     var span = nums[nums.length - 1] - nums[0];
     var iName = span < INTERVAL_NAMES.length ? INTERVAL_NAMES[span] : ('+' + span);
     return { name: iName, notes: noteNames };
@@ -712,10 +765,11 @@ function getChordFromMidi(notesMap) {
     for (var pi = 0; pi < CHORD_PATTERNS.length; pi++) {
       var pat = CHORD_PATTERNS[pi].i;
       if (!setsEqual(pat, ivs)) continue;
-      var priority = (root === bassPc ? 2 : 1);
-      if (!best || priority > best.priority ||
-          (priority === best.priority && pat.length > best.pat.length)) {
-        best = { root: root, pat: pat, name: CHORD_PATTERNS[pi].n, priority: priority };
+      var score = patQuality(pat) * 100
+                + (root === bassPc ? 10 : 0)
+                + pat.length;
+      if (!best || score > best.score) {
+        best = { root: root, pat: pat, name: CHORD_PATTERNS[pi].n, score: score };
       }
     }
   }
@@ -749,6 +803,12 @@ function getChordFromMidi(notesMap) {
     var lbl = NOTE_NAMES[fit.root] + fit.name + '?';
     if (fit.root !== bassPc) lbl += '/' + NOTE_NAMES[bassPc];
     return { name: lbl, notes: noteNames };
+  }
+
+  if (pcs.length === 2) {
+    var span3 = nums[nums.length - 1] - nums[0];
+    var iName3 = span3 < INTERVAL_NAMES.length ? INTERVAL_NAMES[span3] : ('+' + span3);
+    return { name: iName3, notes: noteNames };
   }
 
   return { name: '?', notes: noteNames };
@@ -1027,6 +1087,8 @@ function draw() {
         var extChord = getChordFromMidi(externalNotes);
         if (extChord) extChordPersist = extChord;
         show = extChord || extChordPersist;
+        extPeakPcs = {};
+        for (var _ep in externalNotes) extPeakPcs[(+_ep) % 12] = 1;
       } else {
         show = extChordPersist;
       }
@@ -1036,6 +1098,7 @@ function draw() {
       // Ext ghost: all ext notes released, show last ext chord dithered
       show = extChordPersist;
       dither = true;
+      if (extPeakPcs) persistPcs = extPeakPcs;
     }
   } else {
     // Pad mode
@@ -1109,6 +1172,7 @@ globalThis.init = function() {
   externalNotes    = {};
   extChordPersist  = null;
   extBuildingMax   = 0;
+  extPeakPcs       = null;
   externalPadLeds  = {};
   lastVelocity     = 0;
   lastRawNote      = -1;
@@ -1353,6 +1417,7 @@ globalThis.onMidiMessageExternal = function(msg) {
     if (wasExtSilent) {
       // New ext burst: clear physical chord state so ext takes over the grid.
       extBuildingMax = 0;
+      extPeakPcs = null;
       flushAllPitches();
       activeNotes = {};
       chordSnapshot = {};
