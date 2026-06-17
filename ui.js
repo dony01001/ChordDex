@@ -133,28 +133,18 @@ var lastVelocity  = 0;
 var lastRawNote   = -1;
 var dirty         = true;
 var _needsInitPaint  = true;   // paint LEDs on first tick (init() padLed sends may be dropped)
+var nativeSnapshot   = null;   // Move's native pad colors captured before we paint (for exit restore)
 
 // Progressive LED paint state (avoid flooding internal MIDI queue at init).
 var paintIndex    = 0;  // next pad to paint (0..31), 32 = done
 var PAINT_PER_TICK = 4;
 
-// Pokeball splash on tool open (frames of ticks).
-var splashTicks   = 0;
-var SPLASH_FRAMES = 45; // how long the splash stays before fading to scale
-
-// Pokédex palette: white screen, red body, yellow button.
-var LED_ROOT    = 120; // White — C (root), like the Pokédex screen
-var LED_SCALE   = 1;   // BrightRed — in-scale notes, Pokédex body
+// LED palette
+var LED_ROOT    = 120; // White — C (root)
+var LED_SCALE   = 1;   // BrightRed — in-scale notes
 var LED_OUT     = 0;   // Black — out-of-scale, off
-var LED_PRESSED = 8;   // BrightYellow — pressed pad, Pokédex button
+var LED_PRESSED = 8;   // BrightYellow — pressed pad
 var LED_GHOST   = 7;   // DimYellow — ghost pads (dimmer than pressed)
-
-
-// Pokeball palette
-var LED_POKE_RED    = 127; // pure red — top half
-var LED_POKE_BLACK  = 0;   // center band
-var LED_POKE_WHITE  = 120; // bottom half + button
-var LED_POKE_BUTTON = 126; // button accent (green, like a Pokéball button)
 
 // C major scale pitch classes: C D E F G A B
 var SCALE_MAJOR = { 0:1, 2:1, 4:1, 5:1, 7:1, 9:1, 11:1 };
@@ -163,6 +153,33 @@ function padLed(note, vel) {
   if (note < 68 || note > 99) return;
   // Tool modules use 0x09 prefix (see shared/input_filter.mjs setLED).
   move_midi_internal_send([0x09, 0x90, note, vel]);
+}
+
+// ChordDex is a non-overtake tool, so firmware's auto LED-restore-on-exit
+// (schwung v0.9.16) does NOT apply — that path only fires for overtake modules.
+// We snapshot Move's native pad colors at open (before painting) and replay them
+// on exit so the pads return to their pre-ChordDex state instead of going dark.
+function captureNativeSnapshot() {
+  if (typeof shadow_get_pad_led_snapshot !== 'function') return;
+  nativeSnapshot = shadow_get_pad_led_snapshot();  // { "68": color, ... } notes 68-99
+}
+
+function restoreNativePads() {
+  // shadow_get_move_ui_mode() (schwung v0.9.16): 0=unknown 1=session 2=note 3=set_overview.
+  // Only note mode has a scale-based pad layout that matches ChordDex's, so the
+  // snapshot restore (in-scale native color, out-of-scale off) reproduces the
+  // native look. In session / set_overview Move fills the pads with a uniform
+  // transition color when the tool opens (confirmed via debug: ~123 on all pads),
+  // so the snapshot can't recover the real clip grid — blank instead and let Move
+  // repaint when the user touches the grid or re-selects the view.
+  var mode = (typeof shadow_get_move_ui_mode === 'function') ? shadow_get_move_ui_mode() : 2;
+  var noteView = (mode === 2 || mode === 0);
+  for (var n = 68; n <= 99; n++) {
+    if (!noteView) { padLed(n, 0); continue; }
+    if (!SCALE_MAJOR[pc(n)]) { padLed(n, 0); continue; }
+    var c = nativeSnapshot ? nativeSnapshot[n] : null;
+    padLed(n, (typeof c === 'number') ? c : 0);
+  }
 }
 
 // Linear semitone shift: find pad whose absSemi == absSemi(origPad) - shiftDelta.
@@ -347,26 +364,6 @@ function drawKeyboard(activePcs, persistPcs) {
 
 function schedulePaintBase() {
   paintIndex = 0;
-}
-
-// Pokéball splash: 4 rows x 8 cols. Row 0 = bottom.
-// Top two rows red, row 1 is the black band with a white button center,
-// bottom row white. Nostalgic Pokédex vibe.
-function pokeballColor(note) {
-  var base = note - 68;
-  var r = Math.floor(base / 8);
-  var c = base - r * 8;
-  if (r === 3) return LED_POKE_RED;        // top row
-  if (r === 2) return LED_POKE_RED;        // upper middle
-  if (r === 1) {                           // band row with center button
-    if (c === 3 || c === 4) return LED_POKE_BUTTON;
-    return LED_POKE_BLACK;
-  }
-  return LED_POKE_WHITE;                   // bottom row
-}
-
-function paintPokeball() {
-  for (var n = 68; n <= 99; n++) padLed(n, pokeballColor(n));
 }
 
 function paintTick() {
@@ -1168,6 +1165,7 @@ globalThis.init = function() {
   // _needsInitPaint defers LED painting to first tick() so padLed messages
   // aren't dropped before the host has shown the tool UI.
   _needsInitPaint  = true;
+  nativeSnapshot   = null;
   activeNotes      = {};
   externalNotes    = {};
   extChordPersist  = null;
@@ -1199,6 +1197,7 @@ globalThis.init = function() {
 globalThis.tick = function() {
   if (_needsInitPaint) {
     _needsInitPaint = false;
+    captureNativeSnapshot();  // grab Move's native pad colors BEFORE we overwrite them
     paintBase();        // first tick after open: paint all LEDs at once
     paintIndex = 32;    // mark done; paintTick() below is a no-op
     dirty = true;
@@ -1237,6 +1236,7 @@ globalThis.onMidiMessageInternal = function(msg) {
     }
     saveSettings();
     flushAllPitches();
+    restoreNativePads();  // repaint Move's native pad colors (firmware won't, non-overtake tool)
     if (typeof host_return_to_menu === 'function') host_return_to_menu();
     else if (typeof host_exit_module === 'function') host_exit_module();
     return;
