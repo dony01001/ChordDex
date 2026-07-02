@@ -21,8 +21,15 @@ scp module.json "${MOVE_USER}@${MOVE_HOST}:${REMOTE_DIR}/module.json"
 scp ui.js       "${MOVE_USER}@${MOVE_HOST}:${REMOTE_DIR}/ui.js"
 scp help.json   "${MOVE_USER}@${MOVE_HOST}:${REMOTE_DIR}/help.json"
 
-# Ensure no stale dsp.so from previous experiments
-ssh "${MOVE_USER}@${MOVE_HOST}" "rm -f ${REMOTE_DIR}/dsp.so"
+# MIDI-monitor DSP (dist/dsp.so, built by build-dsp.sh).
+# ATOMIC swap: overwriting a dlopen'd .so in place corrupts its mapped pages
+# and can crash MoveOriginal — scp to a temp name, then mv over the target.
+if [ -f dist/dsp.so ]; then
+  scp dist/dsp.so "${MOVE_USER}@${MOVE_HOST}:${REMOTE_DIR}/dsp.so.new"
+  ssh "${MOVE_USER}@${MOVE_HOST}" "mv ${REMOTE_DIR}/dsp.so.new ${REMOTE_DIR}/dsp.so"
+else
+  echo "NOTE: dist/dsp.so not found — run ./build-dsp.sh first (SEQ monitor disabled without it)."
+fi
 
 ssh "${MOVE_USER}@${MOVE_HOST}" "chown -R ableton:users ${REMOTE_DIR}"
 

@@ -135,6 +135,113 @@ var dirty         = true;
 var _needsInitPaint  = true;   // paint LEDs on first tick (init() padLed sends may be dropped)
 var nativeSnapshot   = null;   // Move's native pad colors captured before we paint (for exit restore)
 
+// ── MIDI-monitor DSP bridge ─────────────────────────────────────────────────
+// A tiny companion dsp.so (dsp/monitor.c) rides in the shim's overtake-DSP
+// slot and receives the notes Move actually PLAYS (MIDI_OUT cable 2: sequencer
+// clip playback + pad-triggered synth notes) — a feed the JS callbacks never
+// see (they only get MIDI_IN). The UI polls it via host_module_get_param.
+//
+// Load protocol mirrors Movy: `load` via the overtake_dsp: param channel is
+// fire-and-forget on a single-slot SHM, so we probe `ping` and re-issue the
+// load until it answers, then poll `notes` at a fixed cadence.
+var DSP_PATH = '/data/UserData/schwung/modules/tools/chorddex/dsp.so';
+var DSP_VERSION = '1';               // must match ENGINE_VERSION in dsp/monitor.c
+var monitorNotes   = {};             // { midiPitch: vel } — what Move is sounding now
+var monChordPersist = null;          // last monitor chord (ghost between seq steps)
+var monitorPlaying = false;          // Move transport running (from DSP realtime feed)
+var monitorGen     = -1;             // last seen DSP change counter
+var dspBoot        = 'probe';        // 'probe' | 'ok' | 'absent'
+var dspProbeCountdown = 1;
+var dspProbeFailures  = 0;
+var dspLoadAttempts   = 0;
+var dspPollCountdown  = 1;
+var dspStatusFailures = 0;
+var DSP_PROBE_TICKS = 30, DSP_PROBES_PER_LOAD = 10, DSP_MAX_LOADS = 3;
+var DSP_POLL_TICKS = 8, DSP_MAX_STATUS_FAILURES = 16;
+
+function dspSet(key, value) {
+  if (typeof host_module_set_param_blocking === 'function') {
+    host_module_set_param_blocking(key, value, 50);
+  } else if (typeof host_module_set_param === 'function') {
+    host_module_set_param(key, value);
+  }
+}
+
+function dspAvailable() {
+  return typeof host_module_get_param === 'function'
+      && typeof host_module_set_param === 'function';
+}
+
+// Parse "g<gen> p<0|1>;60:100,64:90,..." into monitorNotes. Returns true when
+// the note set changed (gen advanced).
+function dspParseNotes(s) {
+  var semi = s.indexOf(';');
+  if (semi < 0) return false;
+  var head = s.substring(0, semi);
+  var hm = /^g(\d+) p([01])$/.exec(head);
+  if (!hm) return false;
+  monitorPlaying = hm[2] === '1';
+  var gen = +hm[1];
+  if (gen === monitorGen) return false;
+  monitorGen = gen;
+  monitorNotes = {};
+  var list = s.substring(semi + 1);
+  if (list.length > 0) {
+    var parts = list.split(',');
+    for (var i = 0; i < parts.length; i++) {
+      var cv = parts[i].split(':');
+      var p = +cv[0], v = +cv[1];
+      if (p >= 0 && p <= 127 && v > 0) monitorNotes[p] = v;
+    }
+  }
+  return true;
+}
+
+function dspTick() {
+  if (!dspAvailable() || dspBoot === 'absent') return;
+  if (dspBoot === 'probe') {
+    if (--dspProbeCountdown > 0) return;
+    dspProbeCountdown = DSP_PROBE_TICKS;
+    var pong = host_module_get_param('ping');
+    if (pong === 'pong ' + DSP_VERSION) {
+      dspBoot = 'ok';
+      dspStatusFailures = 0;
+      dspPollCountdown = 1;
+      return;
+    }
+    dspProbeFailures++;
+    var stale = pong !== null && pong !== undefined;
+    if (stale || dspProbeFailures >= DSP_PROBES_PER_LOAD) {
+      dspProbeFailures = 0;
+      if (dspLoadAttempts >= DSP_MAX_LOADS) {
+        dspBoot = 'absent';   // no DSP — ChordDex works exactly as before
+        return;
+      }
+      dspLoadAttempts++;
+      dspSet('load', DSP_PATH);
+    }
+    return;
+  }
+  // Steady state: poll active notes.
+  if (--dspPollCountdown > 0) return;
+  dspPollCountdown = DSP_POLL_TICKS;
+  var s = host_module_get_param('notes');
+  if (s === null || s === undefined) {
+    if (++dspStatusFailures >= DSP_MAX_STATUS_FAILURES) {
+      // Engine vanished (another tool clobbered the slot) — reprobe.
+      dspBoot = 'probe';
+      dspProbeCountdown = 1;
+      dspProbeFailures = 0;
+      monitorNotes = {};
+      monitorPlaying = false;
+      monitorGen = -1;
+    }
+    return;
+  }
+  dspStatusFailures = 0;
+  if (dspParseNotes(s)) dirty = true;
+}
+
 // Progressive LED paint state (avoid flooding internal MIDI queue at init).
 var paintIndex    = 0;  // next pad to paint (0..31), 32 = done
 var PAINT_PER_TICK = 4;
@@ -1022,12 +1129,24 @@ function draw() {
   for (var _k in activeNotes) activeCount++;
   var now = Date.now();
 
-  // useExt: show ext chord when USB-A notes are playing, or as ghost when no pads held
-  var useExt = extActive || (extChordPersist !== null && activeCount === 0);
+  // Monitor state (notes Move is playing — sequencer/clip playback, via DSP)
+  var monCount = 0;
+  for (var _mk in monitorNotes) monCount++;
+  var monActive = monCount > 0;
+  // Monitor shows while Move plays and neither pads nor USB-A are active.
+  // Ghost between sequencer steps only while transport keeps running.
+  var useMon = !extActive && activeCount === 0 &&
+               (monActive || (monitorPlaying && monChordPersist !== null));
 
-  // Header right label: EXT badge (ext mode) or octave-shift indicator (pad mode)
+  // useExt: show ext chord when USB-A notes are playing, or as ghost when no
+  // pads are held and the monitor isn't live.
+  var useExt = extActive || (extChordPersist !== null && activeCount === 0 && !useMon);
+
+  // Header right label: EXT > SEQ (Move playback) > transpose shift.
   if (useExt) {
     print(128 - 3 * 6 - 2, 1, 'EXT', 0);
+  } else if (useMon) {
+    print(128 - 3 * 6 - 2, 1, 'SEQ', 0);
   } else if (transLabel) {
     print(128 - transLabel.length * 6 - 2, 1, transLabel, 0);
   }
@@ -1073,7 +1192,21 @@ function draw() {
   var activePcs = {};
   var persistPcs = null;
 
-  if (useExt) {
+  if (useMon) {
+    // Move-playback monitor: chord from the notes Move is sounding (DSP feed).
+    // Display only — pads keep whatever ChordDex painted; no MIDI echo out.
+    if (monActive) {
+      var monChord = getChordFromMidi(monitorNotes);
+      if (monChord) monChordPersist = monChord;
+      show = monChord || monChordPersist;
+      dither = false;
+      for (var _mn in monitorNotes) activePcs[(+_mn) % 12] = 1;
+    } else {
+      // Gap between sequencer steps — hold last chord dithered while playing.
+      show = monChordPersist;
+      dither = true;
+    }
+  } else if (useExt) {
     // External MIDI mode: display chord from USB-A notes, ignore pad chord
     if (extActive) {
       // Only update extChordPersist while note count is at peak or growing —
@@ -1154,7 +1287,12 @@ function draw() {
       lastAnnouncedLabel = show.name;
       announce(speakLabel(show.name));
     }
-  } else if (!useExt && activeCount === 0) {
+  } else if (useMon && monActive && show) {
+    if (show.name !== lastAnnouncedLabel) {
+      lastAnnouncedLabel = show.name;
+      announce(speakLabel(show.name));
+    }
+  } else if (!useExt && !useMon && activeCount === 0) {
     lastAnnouncedLabel = '';
   }
 
@@ -1172,6 +1310,16 @@ globalThis.init = function() {
   extBuildingMax   = 0;
   extPeakPcs       = null;
   externalPadLeds  = {};
+  monitorNotes     = {};
+  monChordPersist  = null;
+  monitorPlaying   = false;
+  monitorGen       = -1;
+  dspBoot          = 'probe';
+  dspProbeCountdown = 1;
+  dspProbeFailures = 0;
+  dspLoadAttempts  = 0;
+  dspPollCountdown = 1;
+  dspStatusFailures = 0;
   lastVelocity     = 0;
   lastRawNote      = -1;
   lastAnnouncedLabel = '';
@@ -1209,6 +1357,8 @@ globalThis.tick = function() {
   // This replaces the old separate active-note + ghost-pad loops; those were
   // incomplete when peakPads was rebuilt and dropped stale pads mid-session.
   paintAllNow();
+  // MIDI-monitor DSP: boot probe / notes poll (Move playback → SEQ display).
+  dspTick();
   // Force redraw once the release-debounce window expires so a staggered
   // release transitions without needing another MIDI event.
   if (lastActiveCount > 0 && lastActiveCount < buildingMaxCount &&
@@ -1236,6 +1386,8 @@ globalThis.onMidiMessageInternal = function(msg) {
     }
     saveSettings();
     flushAllPitches();
+    // Release the shim's single overtake-DSP slot so other tools find it free.
+    if (dspBoot === 'ok') dspSet('unload', '1');
     restoreNativePads();  // repaint Move's native pad colors (firmware won't, non-overtake tool)
     if (typeof host_return_to_menu === 'function') host_return_to_menu();
     else if (typeof host_exit_module === 'function') host_exit_module();
