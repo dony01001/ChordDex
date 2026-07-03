@@ -133,28 +133,133 @@ var lastVelocity  = 0;
 var lastRawNote   = -1;
 var dirty         = true;
 var _needsInitPaint  = true;   // paint LEDs on first tick (init() padLed sends may be dropped)
+var nativeSnapshot   = null;   // Move's native pad colors captured before we paint (for exit restore)
+
+// ── MIDI-monitor DSP bridge ─────────────────────────────────────────────────
+// A tiny companion dsp.so (dsp/monitor.c) rides in the shim's overtake-DSP
+// slot and receives the notes Move actually PLAYS (MIDI_OUT cable 2: sequencer
+// clip playback + pad-triggered synth notes) — a feed the JS callbacks never
+// see (they only get MIDI_IN). The UI polls it via host_module_get_param.
+//
+// Load protocol mirrors Movy: `load` via the overtake_dsp: param channel is
+// fire-and-forget on a single-slot SHM, so we probe `ping` and re-issue the
+// load until it answers, then poll `notes` at a fixed cadence.
+var DSP_PATH = '/data/UserData/schwung/modules/tools/chorddex/dsp.so';
+var DSP_VERSION = '1';               // must match ENGINE_VERSION in dsp/monitor.c
+var monitorNotes   = {};             // { midiPitch: vel } — what Move is sounding now
+var monChordPersist = null;          // last monitor chord (ghost between seq steps)
+// Echo guard: ChordDex's own injected notes bounce back on MIDI_OUT and land
+// in monitorNotes until the next poll (~40-80ms). Suppress SEQ display/paint
+// briefly after any local pad activity so releases don't flash green.
+var lastLocalPadMs = 0;
+var SEQ_ECHO_GUARD_MS = 500;
+var monitorPlaying = false;          // Move transport running (from DSP realtime feed)
+var monitorGen     = -1;             // last seen DSP change counter
+var dspBoot        = 'probe';        // 'probe' | 'ok' | 'absent'
+var dspProbeCountdown = 1;
+var dspProbeFailures  = 0;
+var dspLoadAttempts   = 0;
+var dspPollCountdown  = 1;
+var dspStatusFailures = 0;
+var DSP_PROBE_TICKS = 30, DSP_PROBES_PER_LOAD = 10, DSP_MAX_LOADS = 3;
+var DSP_POLL_TICKS = 8, DSP_MAX_STATUS_FAILURES = 16;
+
+function dspSet(key, value) {
+  if (typeof host_module_set_param_blocking === 'function') {
+    host_module_set_param_blocking(key, value, 50);
+  } else if (typeof host_module_set_param === 'function') {
+    host_module_set_param(key, value);
+  }
+}
+
+function dspAvailable() {
+  return typeof host_module_get_param === 'function'
+      && typeof host_module_set_param === 'function';
+}
+
+// Parse "g<gen> p<0|1>;60:100,64:90,..." into monitorNotes. Returns true when
+// the note set changed (gen advanced).
+function dspParseNotes(s) {
+  var semi = s.indexOf(';');
+  if (semi < 0) return false;
+  var head = s.substring(0, semi);
+  var hm = /^g(\d+) p([01])$/.exec(head);
+  if (!hm) return false;
+  monitorPlaying = hm[2] === '1';
+  var gen = +hm[1];
+  if (gen === monitorGen) return false;
+  monitorGen = gen;
+  monitorNotes = {};
+  var list = s.substring(semi + 1);
+  if (list.length > 0) {
+    var parts = list.split(',');
+    for (var i = 0; i < parts.length; i++) {
+      var cv = parts[i].split(':');
+      var p = +cv[0], v = +cv[1];
+      if (p >= 0 && p <= 127 && v > 0) monitorNotes[p] = v;
+    }
+  }
+  return true;
+}
+
+function dspTick() {
+  if (!dspAvailable() || dspBoot === 'absent') return;
+  if (dspBoot === 'probe') {
+    if (--dspProbeCountdown > 0) return;
+    dspProbeCountdown = DSP_PROBE_TICKS;
+    var pong = host_module_get_param('ping');
+    if (pong === 'pong ' + DSP_VERSION) {
+      dspBoot = 'ok';
+      dspStatusFailures = 0;
+      dspPollCountdown = 1;
+      return;
+    }
+    dspProbeFailures++;
+    var stale = pong !== null && pong !== undefined;
+    if (stale || dspProbeFailures >= DSP_PROBES_PER_LOAD) {
+      dspProbeFailures = 0;
+      if (dspLoadAttempts >= DSP_MAX_LOADS) {
+        dspBoot = 'absent';   // no DSP — ChordDex works exactly as before
+        return;
+      }
+      dspLoadAttempts++;
+      dspSet('load', DSP_PATH);
+    }
+    return;
+  }
+  // Steady state: poll active notes.
+  if (--dspPollCountdown > 0) return;
+  dspPollCountdown = DSP_POLL_TICKS;
+  var s = host_module_get_param('notes');
+  if (s === null || s === undefined) {
+    if (++dspStatusFailures >= DSP_MAX_STATUS_FAILURES) {
+      // Engine vanished (another tool clobbered the slot) — reprobe.
+      dspBoot = 'probe';
+      dspProbeCountdown = 1;
+      dspProbeFailures = 0;
+      monitorNotes = {};
+      monitorPlaying = false;
+      monitorGen = -1;
+    }
+    return;
+  }
+  dspStatusFailures = 0;
+  if (dspParseNotes(s)) dirty = true;
+}
 
 // Progressive LED paint state (avoid flooding internal MIDI queue at init).
 var paintIndex    = 0;  // next pad to paint (0..31), 32 = done
 var PAINT_PER_TICK = 4;
 
-// Pokeball splash on tool open (frames of ticks).
-var splashTicks   = 0;
-var SPLASH_FRAMES = 45; // how long the splash stays before fading to scale
-
-// Pokédex palette: white screen, red body, yellow button.
-var LED_ROOT    = 120; // White — C (root), like the Pokédex screen
-var LED_SCALE   = 1;   // BrightRed — in-scale notes, Pokédex body
+// LED palette
+var LED_ROOT    = 120; // White — C (root)
+var LED_SCALE   = 1;   // BrightRed — in-scale notes
 var LED_OUT     = 0;   // Black — out-of-scale, off
-var LED_PRESSED = 8;   // BrightYellow — pressed pad, Pokédex button
+var LED_PRESSED = 8;   // BrightYellow — pressed pad
 var LED_GHOST   = 7;   // DimYellow — ghost pads (dimmer than pressed)
-
-
-// Pokeball palette
-var LED_POKE_RED    = 127; // pure red — top half
-var LED_POKE_BLACK  = 0;   // center band
-var LED_POKE_WHITE  = 120; // bottom half + button
-var LED_POKE_BUTTON = 126; // button accent (green, like a Pokéball button)
+var LED_SEQ     = 126; // Green — notes Move is playing (SEQ monitor). Same green
+                       // as the firmware's async auto-light, so its stray flashes
+                       // blend into our steady color instead of fighting it.
 
 // C major scale pitch classes: C D E F G A B
 var SCALE_MAJOR = { 0:1, 2:1, 4:1, 5:1, 7:1, 9:1, 11:1 };
@@ -163,6 +268,33 @@ function padLed(note, vel) {
   if (note < 68 || note > 99) return;
   // Tool modules use 0x09 prefix (see shared/input_filter.mjs setLED).
   move_midi_internal_send([0x09, 0x90, note, vel]);
+}
+
+// ChordDex is a non-overtake tool, so firmware's auto LED-restore-on-exit
+// (schwung v0.9.16) does NOT apply — that path only fires for overtake modules.
+// We snapshot Move's native pad colors at open (before painting) and replay them
+// on exit so the pads return to their pre-ChordDex state instead of going dark.
+function captureNativeSnapshot() {
+  if (typeof shadow_get_pad_led_snapshot !== 'function') return;
+  nativeSnapshot = shadow_get_pad_led_snapshot();  // { "68": color, ... } notes 68-99
+}
+
+function restoreNativePads() {
+  // shadow_get_move_ui_mode() (schwung v0.9.16): 0=unknown 1=session 2=note 3=set_overview.
+  // Only note mode has a scale-based pad layout that matches ChordDex's, so the
+  // snapshot restore (in-scale native color, out-of-scale off) reproduces the
+  // native look. In session / set_overview Move fills the pads with a uniform
+  // transition color when the tool opens (confirmed via debug: ~123 on all pads),
+  // so the snapshot can't recover the real clip grid — blank instead and let Move
+  // repaint when the user touches the grid or re-selects the view.
+  var mode = (typeof shadow_get_move_ui_mode === 'function') ? shadow_get_move_ui_mode() : 2;
+  var noteView = (mode === 2 || mode === 0);
+  for (var n = 68; n <= 99; n++) {
+    if (!noteView) { padLed(n, 0); continue; }
+    if (!SCALE_MAJOR[pc(n)]) { padLed(n, 0); continue; }
+    var c = nativeSnapshot ? nativeSnapshot[n] : null;
+    padLed(n, (typeof c === 'number') ? c : 0);
+  }
 }
 
 // Linear semitone shift: find pad whose absSemi == absSemi(origPad) - shiftDelta.
@@ -272,10 +404,30 @@ function paintBase() {
 // Immediate full repaint respecting activeNotes — used to crush firmware
 // auto-light (green flashes) right after ext-MIDI bursts. Costlier than
 // the progressive paintTick, but deterministic.
+// Also paints SEQ pads: pads whose sounding pitch is in monitorNotes light
+// green (exact-pitch match, all isomorphic twins). Monitor pitches that fall
+// outside the grid's current range fall back to pitch-class matching so a
+// low/high clip still shows its chord shape on the pads. Recomputed each call
+// (runs every tick) so transpose/octave shifts stay in sync automatically.
 function paintAllNow() {
+  var seqExact = null, seqPcs = null;
+  var seqOk = (Date.now() - lastLocalPadMs) > SEQ_ECHO_GUARD_MS;
+  if (seqOk) for (var _q in monitorNotes) {
+    seqExact = {}; seqPcs = {};
+    for (var mp in monitorNotes) {
+      var pitch = +mp, found = false;
+      for (var sn = 68; sn <= 99; sn++) {
+        if (padPitch(sn) === pitch) { seqExact[sn] = 1; found = true; }
+      }
+      if (!found) seqPcs[((pitch % 12) + 12) % 12] = 1;
+    }
+    break;
+  }
   for (var n = 68; n <= 99; n++) {
     if (activeNotes[n]) padLed(n, LED_PRESSED);
     else if (semiHasActive(soundingSemi(n))) padLed(n, LED_PRESSED);
+    else if (seqExact && seqExact[n]) padLed(n, LED_SEQ);
+    else if (seqPcs && seqPcs[((soundingSemi(n) % 12) + 12) % 12]) padLed(n, LED_SEQ);
     else padLed(n, baseColor(n));
   }
 }
@@ -347,26 +499,6 @@ function drawKeyboard(activePcs, persistPcs) {
 
 function schedulePaintBase() {
   paintIndex = 0;
-}
-
-// Pokéball splash: 4 rows x 8 cols. Row 0 = bottom.
-// Top two rows red, row 1 is the black band with a white button center,
-// bottom row white. Nostalgic Pokédex vibe.
-function pokeballColor(note) {
-  var base = note - 68;
-  var r = Math.floor(base / 8);
-  var c = base - r * 8;
-  if (r === 3) return LED_POKE_RED;        // top row
-  if (r === 2) return LED_POKE_RED;        // upper middle
-  if (r === 1) {                           // band row with center button
-    if (c === 3 || c === 4) return LED_POKE_BUTTON;
-    return LED_POKE_BLACK;
-  }
-  return LED_POKE_WHITE;                   // bottom row
-}
-
-function paintPokeball() {
-  for (var n = 68; n <= 99; n++) padLed(n, pokeballColor(n));
 }
 
 function paintTick() {
@@ -833,6 +965,12 @@ var FONT_5x7 = {
   'e':[0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E],
   't':[0x08,0x08,0x1E,0x08,0x08,0x09,0x06],
   'v':[0x00,0x00,0x11,0x11,0x11,0x0A,0x04],
+  'n':[0x00,0x00,0x16,0x19,0x11,0x11,0x11],
+  'o':[0x00,0x00,0x0E,0x11,0x11,0x11,0x0E],
+  'r':[0x00,0x00,0x16,0x19,0x10,0x10,0x10],
+  '(':[0x02,0x04,0x08,0x08,0x08,0x04,0x02],
+  ')':[0x08,0x04,0x02,0x02,0x02,0x04,0x08],
+  ',':[0x00,0x00,0x00,0x00,0x0C,0x04,0x08],
   'b':[0x10,0x10,0x10,0x1E,0x11,0x11,0x1E],
   'd':[0x01,0x01,0x01,0x0F,0x11,0x11,0x0F],
   'g':[0x00,0x0E,0x11,0x11,0x0F,0x01,0x0E],
@@ -996,6 +1134,16 @@ function drawSettings() {
 
   // No active settings rows. Menu shell kept for future use.
 
+  // Monitor-DSP diagnostics (temporary): boot state + event counters.
+  print(4, 18, 'dsp: ' + dspBoot, 1);
+  if (dspBoot === 'ok' && typeof host_module_get_param === 'function') {
+    var dbg = host_module_get_param('dbg');
+    if (dbg) print(4, 28, dbg, 1);
+    var mc = 0;
+    for (var _dk in monitorNotes) mc++;
+    print(4, 38, 'mon notes: ' + mc + ' gen: ' + monitorGen, 1);
+  }
+
   fill_rect(0, 55, 128, 1, 1);
   if (settingsEditing) {
     print(2, 57, 'jog:val  clk:ok', 1);
@@ -1025,12 +1173,27 @@ function draw() {
   for (var _k in activeNotes) activeCount++;
   var now = Date.now();
 
-  // useExt: show ext chord when USB-A notes are playing, or as ghost when no pads held
-  var useExt = extActive || (extChordPersist !== null && activeCount === 0);
+  // Monitor state (notes Move is playing — sequencer/clip playback, via DSP)
+  var monCount = 0;
+  for (var _mk in monitorNotes) monCount++;
+  var monActive = monCount > 0;
+  // Monitor shows while Move plays and neither pads nor USB-A are active.
+  // Ghost between sequencer steps only while transport keeps running.
+  // Echo guard: stay off SEQ briefly after local pad activity so our own
+  // note echoes (still in monitorNotes until the next poll) don't flash.
+  var useMon = !extActive && activeCount === 0 &&
+               (now - lastLocalPadMs) > SEQ_ECHO_GUARD_MS &&
+               (monActive || (monitorPlaying && monChordPersist !== null));
 
-  // Header right label: EXT badge (ext mode) or octave-shift indicator (pad mode)
+  // useExt: show ext chord when USB-A notes are playing, or as ghost when no
+  // pads are held and the monitor isn't live.
+  var useExt = extActive || (extChordPersist !== null && activeCount === 0 && !useMon);
+
+  // Header right label: EXT > SEQ (Move playback) > transpose shift.
   if (useExt) {
     print(128 - 3 * 6 - 2, 1, 'EXT', 0);
+  } else if (useMon) {
+    print(128 - 3 * 6 - 2, 1, 'SEQ', 0);
   } else if (transLabel) {
     print(128 - transLabel.length * 6 - 2, 1, transLabel, 0);
   }
@@ -1076,7 +1239,21 @@ function draw() {
   var activePcs = {};
   var persistPcs = null;
 
-  if (useExt) {
+  if (useMon) {
+    // Move-playback monitor: chord from the notes Move is sounding (DSP feed).
+    // Display only — pads keep whatever ChordDex painted; no MIDI echo out.
+    if (monActive) {
+      var monChord = getChordFromMidi(monitorNotes);
+      if (monChord) monChordPersist = monChord;
+      show = monChord || monChordPersist;
+      dither = false;
+      for (var _mn in monitorNotes) activePcs[(+_mn) % 12] = 1;
+    } else {
+      // Gap between sequencer steps — hold last chord dithered while playing.
+      show = monChordPersist;
+      dither = true;
+    }
+  } else if (useExt) {
     // External MIDI mode: display chord from USB-A notes, ignore pad chord
     if (extActive) {
       // Only update extChordPersist while note count is at peak or growing —
@@ -1157,7 +1334,12 @@ function draw() {
       lastAnnouncedLabel = show.name;
       announce(speakLabel(show.name));
     }
-  } else if (!useExt && activeCount === 0) {
+  } else if (useMon && monActive && show) {
+    if (show.name !== lastAnnouncedLabel) {
+      lastAnnouncedLabel = show.name;
+      announce(speakLabel(show.name));
+    }
+  } else if (!useExt && !useMon && activeCount === 0) {
     lastAnnouncedLabel = '';
   }
 
@@ -1168,12 +1350,23 @@ globalThis.init = function() {
   // _needsInitPaint defers LED painting to first tick() so padLed messages
   // aren't dropped before the host has shown the tool UI.
   _needsInitPaint  = true;
+  nativeSnapshot   = null;
   activeNotes      = {};
   externalNotes    = {};
   extChordPersist  = null;
   extBuildingMax   = 0;
   extPeakPcs       = null;
   externalPadLeds  = {};
+  monitorNotes     = {};
+  monChordPersist  = null;
+  monitorPlaying   = false;
+  monitorGen       = -1;
+  dspBoot          = 'probe';
+  dspProbeCountdown = 1;
+  dspProbeFailures = 0;
+  dspLoadAttempts  = 0;
+  dspPollCountdown = 1;
+  dspStatusFailures = 0;
   lastVelocity     = 0;
   lastRawNote      = -1;
   lastAnnouncedLabel = '';
@@ -1199,6 +1392,7 @@ globalThis.init = function() {
 globalThis.tick = function() {
   if (_needsInitPaint) {
     _needsInitPaint = false;
+    captureNativeSnapshot();  // grab Move's native pad colors BEFORE we overwrite them
     paintBase();        // first tick after open: paint all LEDs at once
     paintIndex = 32;    // mark done; paintTick() below is a no-op
     dirty = true;
@@ -1210,6 +1404,10 @@ globalThis.tick = function() {
   // This replaces the old separate active-note + ghost-pad loops; those were
   // incomplete when peakPads was rebuilt and dropped stale pads mid-session.
   paintAllNow();
+  // MIDI-monitor DSP: boot probe / notes poll (Move playback → SEQ display).
+  dspTick();
+  // Live-refresh the settings screen so the DSP diagnostics update.
+  if (settingsOpen) dirty = true;
   // Force redraw once the release-debounce window expires so a staggered
   // release transitions without needing another MIDI event.
   if (lastActiveCount > 0 && lastActiveCount < buildingMaxCount &&
@@ -1237,6 +1435,9 @@ globalThis.onMidiMessageInternal = function(msg) {
     }
     saveSettings();
     flushAllPitches();
+    // Release the shim's single overtake-DSP slot so other tools find it free.
+    if (dspBoot === 'ok') dspSet('unload', '1');
+    restoreNativePads();  // repaint Move's native pad colors (firmware won't, non-overtake tool)
     if (typeof host_return_to_menu === 'function') host_return_to_menu();
     else if (typeof host_exit_module === 'function') host_exit_module();
     return;
@@ -1372,6 +1573,7 @@ globalThis.onMidiMessageInternal = function(msg) {
         externalPadLeds = {};
       }
       var tvel = applyVelocityCurve(vel);
+      lastLocalPadMs = Date.now();
       activeNotes[note] = tvel;
       peakPads[note] = 1;       // immediate ghost tracking (don't wait for draw)
       chordSnapshot[note] = transposeOffset;  // snapshot for ghost-shift tracking
@@ -1385,6 +1587,7 @@ globalThis.onMidiMessageInternal = function(msg) {
 
   } else if (st === 0x80 || (st === 0x90 && vel === 0)) {
     if (isPad) {
+      lastLocalPadMs = Date.now();
       delete activeNotes[note];
       sendPitchOff(note);
       paintTwins(note, false);

@@ -25,6 +25,13 @@ jobs:
           fi
           echo "Version check passed: $TAG_VERSION"
 
+      - name: Build MIDI-monitor DSP (aarch64 cross-compile)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-aarch64-linux-gnu
+          CROSS_PREFIX=aarch64-linux-gnu- ./build-dsp.sh
+          file dist/dsp.so | grep -q "ARM aarch64" || { echo "ERROR: dsp.so is not aarch64"; exit 1; }
+
       - name: Package module
         run: ./scripts/package.sh
 
