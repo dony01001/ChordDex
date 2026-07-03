@@ -148,6 +148,11 @@ var DSP_PATH = '/data/UserData/schwung/modules/tools/chorddex/dsp.so';
 var DSP_VERSION = '1';               // must match ENGINE_VERSION in dsp/monitor.c
 var monitorNotes   = {};             // { midiPitch: vel } — what Move is sounding now
 var monChordPersist = null;          // last monitor chord (ghost between seq steps)
+// Echo guard: ChordDex's own injected notes bounce back on MIDI_OUT and land
+// in monitorNotes until the next poll (~40-80ms). Suppress SEQ display/paint
+// briefly after any local pad activity so releases don't flash green.
+var lastLocalPadMs = 0;
+var SEQ_ECHO_GUARD_MS = 500;
 var monitorPlaying = false;          // Move transport running (from DSP realtime feed)
 var monitorGen     = -1;             // last seen DSP change counter
 var dspBoot        = 'probe';        // 'probe' | 'ok' | 'absent'
@@ -252,6 +257,9 @@ var LED_SCALE   = 1;   // BrightRed — in-scale notes
 var LED_OUT     = 0;   // Black — out-of-scale, off
 var LED_PRESSED = 8;   // BrightYellow — pressed pad
 var LED_GHOST   = 7;   // DimYellow — ghost pads (dimmer than pressed)
+var LED_SEQ     = 126; // Green — notes Move is playing (SEQ monitor). Same green
+                       // as the firmware's async auto-light, so its stray flashes
+                       // blend into our steady color instead of fighting it.
 
 // C major scale pitch classes: C D E F G A B
 var SCALE_MAJOR = { 0:1, 2:1, 4:1, 5:1, 7:1, 9:1, 11:1 };
@@ -396,10 +404,30 @@ function paintBase() {
 // Immediate full repaint respecting activeNotes — used to crush firmware
 // auto-light (green flashes) right after ext-MIDI bursts. Costlier than
 // the progressive paintTick, but deterministic.
+// Also paints SEQ pads: pads whose sounding pitch is in monitorNotes light
+// green (exact-pitch match, all isomorphic twins). Monitor pitches that fall
+// outside the grid's current range fall back to pitch-class matching so a
+// low/high clip still shows its chord shape on the pads. Recomputed each call
+// (runs every tick) so transpose/octave shifts stay in sync automatically.
 function paintAllNow() {
+  var seqExact = null, seqPcs = null;
+  var seqOk = (Date.now() - lastLocalPadMs) > SEQ_ECHO_GUARD_MS;
+  if (seqOk) for (var _q in monitorNotes) {
+    seqExact = {}; seqPcs = {};
+    for (var mp in monitorNotes) {
+      var pitch = +mp, found = false;
+      for (var sn = 68; sn <= 99; sn++) {
+        if (padPitch(sn) === pitch) { seqExact[sn] = 1; found = true; }
+      }
+      if (!found) seqPcs[((pitch % 12) + 12) % 12] = 1;
+    }
+    break;
+  }
   for (var n = 68; n <= 99; n++) {
     if (activeNotes[n]) padLed(n, LED_PRESSED);
     else if (semiHasActive(soundingSemi(n))) padLed(n, LED_PRESSED);
+    else if (seqExact && seqExact[n]) padLed(n, LED_SEQ);
+    else if (seqPcs && seqPcs[((soundingSemi(n) % 12) + 12) % 12]) padLed(n, LED_SEQ);
     else padLed(n, baseColor(n));
   }
 }
@@ -937,6 +965,12 @@ var FONT_5x7 = {
   'e':[0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E],
   't':[0x08,0x08,0x1E,0x08,0x08,0x09,0x06],
   'v':[0x00,0x00,0x11,0x11,0x11,0x0A,0x04],
+  'n':[0x00,0x00,0x16,0x19,0x11,0x11,0x11],
+  'o':[0x00,0x00,0x0E,0x11,0x11,0x11,0x0E],
+  'r':[0x00,0x00,0x16,0x19,0x10,0x10,0x10],
+  '(':[0x02,0x04,0x08,0x08,0x08,0x04,0x02],
+  ')':[0x08,0x04,0x02,0x02,0x02,0x04,0x08],
+  ',':[0x00,0x00,0x00,0x00,0x0C,0x04,0x08],
   'b':[0x10,0x10,0x10,0x1E,0x11,0x11,0x1E],
   'd':[0x01,0x01,0x01,0x0F,0x11,0x11,0x0F],
   'g':[0x00,0x0E,0x11,0x11,0x0F,0x01,0x0E],
@@ -1145,7 +1179,10 @@ function draw() {
   var monActive = monCount > 0;
   // Monitor shows while Move plays and neither pads nor USB-A are active.
   // Ghost between sequencer steps only while transport keeps running.
+  // Echo guard: stay off SEQ briefly after local pad activity so our own
+  // note echoes (still in monitorNotes until the next poll) don't flash.
   var useMon = !extActive && activeCount === 0 &&
+               (now - lastLocalPadMs) > SEQ_ECHO_GUARD_MS &&
                (monActive || (monitorPlaying && monChordPersist !== null));
 
   // useExt: show ext chord when USB-A notes are playing, or as ghost when no
@@ -1536,6 +1573,7 @@ globalThis.onMidiMessageInternal = function(msg) {
         externalPadLeds = {};
       }
       var tvel = applyVelocityCurve(vel);
+      lastLocalPadMs = Date.now();
       activeNotes[note] = tvel;
       peakPads[note] = 1;       // immediate ghost tracking (don't wait for draw)
       chordSnapshot[note] = transposeOffset;  // snapshot for ghost-shift tracking
@@ -1549,6 +1587,7 @@ globalThis.onMidiMessageInternal = function(msg) {
 
   } else if (st === 0x80 || (st === 0x90 && vel === 0)) {
     if (isPad) {
+      lastLocalPadMs = Date.now();
       delete activeNotes[note];
       sendPitchOff(note);
       paintTwins(note, false);
