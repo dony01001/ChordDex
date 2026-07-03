@@ -1100,6 +1100,16 @@ function drawSettings() {
 
   // No active settings rows. Menu shell kept for future use.
 
+  // Monitor-DSP diagnostics (temporary): boot state + event counters.
+  print(4, 18, 'dsp: ' + dspBoot, 1);
+  if (dspBoot === 'ok' && typeof host_module_get_param === 'function') {
+    var dbg = host_module_get_param('dbg');
+    if (dbg) print(4, 28, dbg, 1);
+    var mc = 0;
+    for (var _dk in monitorNotes) mc++;
+    print(4, 38, 'mon notes: ' + mc + ' gen: ' + monitorGen, 1);
+  }
+
   fill_rect(0, 55, 128, 1, 1);
   if (settingsEditing) {
     print(2, 57, 'jog:val  clk:ok', 1);
@@ -1359,6 +1369,8 @@ globalThis.tick = function() {
   paintAllNow();
   // MIDI-monitor DSP: boot probe / notes poll (Move playback → SEQ display).
   dspTick();
+  // Live-refresh the settings screen so the DSP diagnostics update.
+  if (settingsOpen) dirty = true;
   // Force redraw once the release-debounce window expires so a staggered
   // release transitions without needing another MIDI event.
   if (lastActiveCount > 0 && lastActiveCount < buildingMaxCount &&

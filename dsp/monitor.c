@@ -48,6 +48,10 @@ typedef struct {
     volatile uint32_t gen;
     /* 1 while Move's transport runs (0xFA/0xFB..0xFC on cable 0). */
     volatile uint8_t playing;
+    /* Debug counters (get_param("dbg")). */
+    volatile uint32_t n_ext;   /* note events accepted (MIDI_OUT cable-2 feed) */
+    volatile uint32_t n_int;   /* note events ignored (raw internal controls)  */
+    volatile uint32_t n_rt;    /* realtime bytes seen                          */
 } monitor_t;
 
 static const host_api_v1_t *g_host = NULL;
@@ -71,13 +75,13 @@ static void all_notes_off(monitor_t *m) {
 }
 
 static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
-    (void)source;
     monitor_t *m = (monitor_t *)instance;
     if (!m || !msg || len < 1) return;
 
     /* System realtime (len==1): transport state. Clear held notes on stop so
      * the display can't hang on a note whose off got dropped mid-playback. */
     if (len == 1) {
+        m->n_rt++;
         if (msg[0] == MIDI_START || msg[0] == MIDI_CONTINUE) {
             m->playing = 1;
         } else if (msg[0] == MIDI_STOP) {
@@ -89,10 +93,21 @@ static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
 
     if (len < 3) return;
 
+    /* Only the MIDI_OUT cable-2 feed (source EXTERNAL) carries the pitched
+     * notes Move plays. The shim ALSO hands overtake DSPs the raw internal
+     * control stream (source INTERNAL: pad numbers 68-99, step buttons 16-31,
+     * track buttons...) — those are control indices, not pitches. Recording
+     * them made step presses read as ascending note names. Skip them. */
+    if (source != MOVE_MIDI_SOURCE_EXTERNAL) {
+        m->n_int++;
+        return;
+    }
+
     uint8_t type = msg[0] & 0xF0;
     uint8_t d1 = msg[1];
     uint8_t d2 = msg[2];
     if (d1 > 127) return;
+    if (type == 0x90 || type == 0x80) m->n_ext++;
 
     if (type == 0x90 && d2 > 0) {
         m->vel[d1] = d2;
@@ -123,6 +138,12 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
 
     if (strcmp(key, "ping") == 0) {
         return snprintf(buf, buf_len, "pong %s", ENGINE_VERSION);
+    }
+
+    if (strcmp(key, "dbg") == 0) {
+        return snprintf(buf, buf_len, "ext:%u int:%u rt:%u p:%u",
+                        (unsigned)m->n_ext, (unsigned)m->n_int,
+                        (unsigned)m->n_rt, (unsigned)m->playing);
     }
 
     if (strcmp(key, "notes") == 0) {
